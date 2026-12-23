@@ -1,0 +1,13 @@
+/out/
+/build/
+*.exe
+*.dll
+*.pdb
+*.original
+*.delta
+*.log
+*.ini
+*.zip
+*.tmp
+*.local
+__pycache__/
