@@ -1,6 +1,6 @@
 # Credits and sources
 
-[CHampppppppp](https://github.com/CHampppppppp) maintains the integration, quick-start interface, installer and release checks. This independent patch builds on the following work.
+[CHampppppppp](https://github.com/CHampppppppp) maintains the integration, installation wizard and release checks. This independent patch builds on the following work.
 
 | Source | Contribution | Revision |
 | --- | --- | --- |

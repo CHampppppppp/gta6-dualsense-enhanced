@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 using System.Threading;
 using System.Globalization;
 using System.Reflection;
@@ -21,17 +20,6 @@ internal static class Package
 {
     internal const string Version = "0.9.2";
     internal const string Backup = "DualSense-Backup-0.9.2";
-    internal const string Quick = "Play DualSense.cmd";
-    internal const string StartText =
-        "@echo off\r\nsetlocal\r\ncd /d \"%~dp0\" || exit /b 1\r\n" +
-        "start \"\" \".\\vodka-launcher.exe\" --play\r\nendlocal\r\n";
-
-    // Only replace a shortcut that is byte-for-byte the one shipped in v0.9.0.1.
-    internal const string LegacyStartText =
-        "@echo off\r\nsetlocal\r\ncd /d \"%~dp0\" || exit /b 1\r\n" +
-        "set \"LARP_DUALSENSE=native\"\r\nset \"LARP_DS_SDL=0\"\r\nset \"LARP_DS_TRIGGER_STYLE=enhanced\"\r\nset \"LARP_PROMPTS=playstation\"\r\n" +
-        "start \"\" \".\\vodka-launcher.exe\" --play\r\nendlocal\r\n";
-
     internal static readonly string[] Files = { "vodka.exe", "vodka-launcher.exe" };
     internal static readonly bool Chinese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
     internal static string T(string cn, string en) { return Chinese ? cn : en; }
@@ -88,64 +76,6 @@ internal static class Package
         return null;
     }
 
-    internal static ProcessStartInfo PlayInfo(string root)
-    {
-        return new ProcessStartInfo(Path.Combine(root, Files[1]), "--play") {
-            WorkingDirectory=root, UseShellExecute=false
-        };
-    }
-
-    internal const string DesktopName = "GTA6 DualSense.lnk";
-
-    // A shortcut is optional. Never replace a file on the desktop. Only remove
-    // an exact shortcut previously made for this installation on this PC.
-    internal static bool Shortcut(string root, string desktop, bool remove)
-    {
-        if (String.IsNullOrWhiteSpace(desktop) || !Directory.Exists(desktop)) return false;
-        string link = Path.Combine(desktop,DesktopName);
-        string folder = Path.Combine(root,Backup);
-        string stamp = Path.Combine(folder,"quick-start.sha256");
-        Plain(folder); Plain(link); Plain(stamp);
-        if (File.Exists(link)) {
-            if (!File.Exists(stamp) || new FileInfo(stamp).Length!=64 ||
-                Digest(link)!=File.ReadAllText(stamp)) return false;
-            if (remove) { File.Delete(link); File.Delete(stamp); }
-            return true;
-        }
-        if (remove) return true;
-        if (Directory.Exists(link) || !Directory.Exists(folder) || Directory.Exists(stamp)) return false;
-        // A missing link can be recreated. Keep any unrelated receipt intact.
-        if (File.Exists(stamp)) {
-            if (new FileInfo(stamp).Length!=64 || !File.ReadAllText(stamp).All(Uri.IsHexDigit)) return false;
-            File.Delete(stamp);
-        }
-        string temp = Path.Combine(desktop, ".dse-"+Guid.NewGuid().ToString("N")+".lnk");
-        dynamic shell=null, entry=null;
-        try {
-            var info=PlayInfo(root);
-            shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
-            entry=shell.CreateShortcut(temp);
-            entry.TargetPath=info.FileName;
-            entry.WorkingDirectory=info.WorkingDirectory;
-            entry.Arguments=info.Arguments;
-            entry.Description="GTA6 DualSense Enhanced";
-            entry.IconLocation=info.FileName+",0";
-            entry.Save();
-            string hash=Digest(temp);
-            using (var file=File.Open(stamp,FileMode.CreateNew,FileAccess.Write)) {
-                byte[] bytes=Encoding.ASCII.GetBytes(hash);
-                file.Write(bytes,0,bytes.Length);
-            }
-            try { File.Move(temp,link); }
-            catch { if (File.ReadAllText(stamp)==hash) File.Delete(stamp); throw; }
-            return true;
-        } finally {
-            if (entry!=null) Marshal.FinalReleaseComObject(entry);
-            if (shell!=null) Marshal.FinalReleaseComObject(shell);
-            if (File.Exists(temp)) File.Delete(temp);
-        }
-    }
-
     static void Check(bool ok, string why) { if (!ok) throw new InvalidDataException(why); }
 
     static void Plain(string path)
@@ -153,12 +83,6 @@ internal static class Package
         if (File.Exists(path) || Directory.Exists(path))
             Check((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0,
                   T("请使用真实文件夹，跳过了链接 ", "Link not supported: ") + path);
-    }
-
-    static bool ExactScript(string path, string text)
-    {
-        return File.Exists(path) && new FileInfo(path).Length == text.Length &&
-            File.ReadAllBytes(path).SequenceEqual(Encoding.ASCII.GetBytes(text));
     }
 
     internal enum State { Original, Enhanced, Mixed }
@@ -227,18 +151,12 @@ internal static class Package
         if (restore && state==State.Original) return;
         Check(restore || state!=State.Mixed, T("检测到部分安装，请先恢复原版。","Partial installation. Restore first."));
         string folder = Path.Combine(root,Backup);
-        string start = Path.Combine(root,Quick);
         Plain(folder);
-        Plain(start);
-        Check(restore || !Directory.Exists(start), T("启动脚本位置已有同名文件夹。","A folder occupies the quick start path."));
-        bool owned = ExactScript(start,StartText);
-        bool legacy = !restore && ExactScript(start,LegacyStartText);
-        Check(restore || !File.Exists(start) || owned || legacy, T("已有不同的启动脚本，未覆盖。","A different start script already exists."));
-        if (!restore && state==State.Enhanced && owned) return;
+        if (!restore && state==State.Enhanced) return;
         string work = Path.Combine(root,".dse-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
         var done = new List<int>();
-        bool newStart = false, keep = false;
+        bool keep = false;
         try {
             if (!restore && state==State.Original) Directory.CreateDirectory(folder);
             for(int i=0;i<2;i++) {
@@ -265,8 +183,6 @@ internal static class Package
                 }
                 progress(15+i*34);
             }
-            string cmd=Path.Combine(work,"start.tmp");
-            if (!restore && !owned) File.WriteAllText(cmd, StartText, Encoding.ASCII);
             Stopped(root);
             Check(Inspect(root)==state,"Installation changed while preparing files");
             for(int i=0;i<2;i++) {
@@ -279,22 +195,8 @@ internal static class Package
                 progress(65+i*15);
             }
             Check(Inspect(root)==(restore?State.Original:State.Enhanced),"Unexpected final state");
-            if (!restore && !owned) {
-                if (legacy) {
-                    Plain(start);
-                    Check(ExactScript(start,LegacyStartText),T("启动脚本已更改，已停止安装。","Quick start changed during installation."));
-                    File.Replace(cmd,start,Path.Combine(work,"old-start"));
-                } else File.Move(cmd,start);
-                newStart=true;
-            }
-            if (restore && owned && ExactScript(start,StartText))
-                File.Move(start,Path.Combine(work,"old-start"));
         } catch(Exception err) {
             try {
-                if (newStart && ExactScript(start,StartText)) {
-                    if (legacy) File.Replace(Path.Combine(work,"old-start"),start,null);
-                    else File.Delete(start);
-                }
                 for (int k=done.Count-1;k>=0;k--) {
                     int i=done[k];
                     File.Replace(Path.Combine(work,"rollback"+i),Path.Combine(root,Files[i]),null);

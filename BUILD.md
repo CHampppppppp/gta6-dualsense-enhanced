@@ -65,7 +65,7 @@ Set-Location $project
 .\tools\Build-Installer.ps1 -Official $official -Rebuilt $rebuilt
 ```
 
-The build script uses Windows' MSDelta library and the .NET Framework 4.8 C# compiler. It verifies the hashes of the official inputs, checks the build IDs, then reconstructs each block to verify the differences. The tests run in a temporary folder with a mock desktop. They cover installation, interruption, modified inputs, a locked file, legacy shortcuts, user edits and rollback. The final EXE is tested again using a stub for quick play. Both reconstructed files must match the local build and both restored programs must match the official originals. No game is launched.
+The build script uses Windows' MSDelta library and the .NET Framework 4.8 C# compiler. It verifies the hashes of the official inputs, checks the build IDs, then reconstructs each block to verify the differences. The tests use a temporary game folder. They cover directory detection, interruption, modified inputs, a locked file, preservation of existing scripts and shortcuts, and rollback. The packaged EXE is then checked independently. Only the two original program names and the backup directory may remain in a fresh fixture. Both reconstructed files must match the local build and both restored programs must match the official originals. No game is launched.
 
 The launcher UI uses upstream sources unchanged. It is rebuilt alongside the runtime so the two programs share a build ID. The 0.9.2.1 release uses local integration ID `8c042a12e847-20261224074425`. You can reproduce the source tree by applying this repository's patch to the upstream revision. Build IDs depend on your own commit and build time.
 
