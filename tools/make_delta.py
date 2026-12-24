@@ -8,8 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 BASE = {
-    "vodka.exe": "815b6ab5012f08f1cb6d917ce56204da7303aa794b2c5ef74b22354ab74ecb87",
-    "vodka-launcher.exe": "2cfb72cbf2817d3d155545fa08d68c6260af4ddadede7cb8d5ef556936d6ad8a",
+    "vodka.exe": "286fd48de30c2ee1638cfd88cf37002e3e44a0b69317090cfb2f46845283426d",
+    "vodka-launcher.exe": "8494b6703596cbd0fc3e9e8ff5f7e90700c17421b4f497ba488239847042328a",
 }
 
 class Input(c.Structure):
@@ -29,7 +29,7 @@ def sha(path):
 def make(name, base, target, out):
     original, patched = base / name, target / name
     if sha(original) != BASE[name]:
-        raise SystemExit(f"Official Windows x64 0.9.0 required: {name}")
+        raise SystemExit(f"Official Windows x64 0.9.2 required: {name}")
     data = patched.read_bytes()
     for enc in ('utf8', 'utf-16le'):
         for path in (str(Path.home()), str(Path.home().as_posix()), str(Path.cwd())):
@@ -70,7 +70,17 @@ if __name__ == '__main__':
     args = argparse.ArgumentParser(description=__doc__)
     for k in ('official', 'rebuilt', 'output'):
         args.add_argument(k, type=Path)
+    args.add_argument('--check-cache', action='store_true')
     ns = args.parse_args()
+    if ns.check_cache:
+        hashes = (ns.output/'Hashes.cs').read_text(encoding='ascii')
+        for name, reference in BASE.items():
+            if sha(ns.official/name) != reference or reference not in hashes:
+                raise SystemExit('Wrong official version for ' + name)
+            for file in (ns.rebuilt/name, ns.output/(name+'.delta')):
+                if sha(file) not in hashes:
+                    raise SystemExit('Stale artifact for ' + name)
+        raise SystemExit(0)
     ns.output.mkdir(parents=True, exist_ok=True)
     pairs = [make(n, ns.official, ns.rebuilt, ns.output) for n in BASE]
     if pairs[0][0] != pairs[1][0]:

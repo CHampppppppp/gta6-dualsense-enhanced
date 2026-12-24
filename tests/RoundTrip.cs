@@ -15,6 +15,7 @@ internal static class RoundTrip
         try{test();}catch(IOException){refused=true;}catch(InvalidDataException){refused=true;}
         Verify(refused, name);
     }
+    [STAThread]
     static void Main(string[] args) {
         // Use a new tree. The supplied official directory is always read-only.
         string baseDir = Path.GetFullPath(args[0]);
@@ -24,12 +25,19 @@ internal static class RoundTrip
         Directory.CreateDirectory(p);
         string run=Path.Combine(p,Package.Files[0]), ui=Path.Combine(p,Package.Files[1]);
         string script=Path.Combine(p,Package.Quick);
-        string[] untouched={"data/slot/save","mods/user.asi","plugins/test.ini","launcher-config.json","bindings.ini","cache/temp.bin"};
+        string[] untouched={"data/slot/save","mods/user.asi","plugins/test.ini","launcher-config.json","bindings.ini","cache/temp.bin","data/7952987A/settings.ini","DualSense-Backup-0.9.0/previous"};
         Action<int> nop=n=>{};
         try {
+            Verify(!Package.StartText.Contains("LARP_") && Package.StartText.Contains("--play"),"no forced input, prompts or trigger style");
             Verify(Package.Find(parent)==null,"empty host ignored");
             foreach(string f in Package.Files)File.Copy(Path.Combine(baseDir,f),Path.Combine(p,f));
             Verify(Package.Find(parent)==p && Package.Find(ui)==p && Package.Find(p)==p,"directory and file detection");
+            string game=Directory.CreateDirectory(Path.Combine(parent,"Game")).FullName;
+            string title=Path.Combine(game,"game_scarlett_master.exe");
+            File.WriteAllText(title,"fixture");
+            Verify(Package.Find(game)==p && Package.Find(title)==p,"discover sibling VODKA from game folder and file");
+            var play=Package.PlayInfo(p);
+            Verify(play.Arguments=="--play" && play.FileName==ui && play.WorkingDirectory==p,"one-click play uses the saved installation");
             foreach(string file in untouched) {
                 string dst=Path.Combine(p,file);
                 Directory.CreateDirectory(Path.GetDirectoryName(dst));
@@ -45,7 +53,16 @@ internal static class RoundTrip
             Directory.Delete(script);
             File.WriteAllText(script,"user file");
             Reject(()=>Package.Run(p,false,nop),"preserve custom quick start");
-            File.Delete(script);
+            File.WriteAllText(script,Package.LegacyStartText+"rem customized",Encoding.ASCII);
+            Reject(()=>Package.Run(p,false,nop),"reject edited legacy shortcut");
+            File.WriteAllText(script,Package.LegacyStartText,Encoding.ASCII);
+            Reject(()=>Package.Run(p,false,n=>{if(n==80)File.AppendAllText(script,"rem edited");}),"detect late script changes");
+            Verify(File.ReadAllText(script).EndsWith("rem edited") && Package.Inspect(p)==Package.State.Original,"keep late edits and revert both executables");
+            File.WriteAllText(script,Package.LegacyStartText,Encoding.ASCII);
+            Package.Run(p,false,nop);
+            Verify(File.ReadAllText(script)==Package.StartText && Package.Inspect(p)==Package.State.Enhanced,"migrate only the original legacy quick start");
+            Package.Run(p,true,nop);
+            Verify(!File.Exists(script) && Package.Inspect(p)==Package.State.Original,"restore after shortcut migration");
             using(File.Open(ui,FileMode.Open,FileAccess.Read,FileShare.None))
                 Reject(()=>Package.Run(p,false,nop),"refuse busy target");
             bool injected=false;
@@ -55,6 +72,22 @@ internal static class RoundTrip
             Verify(Package.Inspect(p)==Package.State.Enhanced && File.ReadAllText(script)==Package.StartText,"install and verify");
             Package.Run(p,false,nop);
             Verify(Package.Inspect(p)==Package.State.Enhanced,"idempotent install");
+            string desktop=Directory.CreateDirectory(Path.Combine(parent,"Mock Desktop")).FullName;
+            string shortcut=Path.Combine(desktop,Package.DesktopName);
+            File.WriteAllText(shortcut,"other app");
+            Verify(!Package.Shortcut(p,desktop,false) && !Package.Shortcut(p,desktop,true)
+                && File.ReadAllText(shortcut)=="other app","keep a desktop name collision");
+            File.Delete(shortcut);
+            Verify(Package.Shortcut(p,desktop,false) && Package.Shortcut(p,desktop,false),"install desktop shortcut once");
+            dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+            dynamic link=shell.CreateShortcut(shortcut);
+            Verify((string)link.Arguments=="--play" && String.Equals((string)link.TargetPath,ui,StringComparison.OrdinalIgnoreCase),"desktop shortcut opens quick play");
+            System.Runtime.InteropServices.Marshal.FinalReleaseComObject(link);
+            System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);
+            File.AppendAllText(shortcut,"user customization");
+            Verify(!Package.Shortcut(p,desktop,true) && File.Exists(shortcut),"leave edited shortcut alone");
+            File.Delete(shortcut);
+            Verify(Package.Shortcut(p,desktop,false) && Package.Shortcut(p,desktop,true) && !File.Exists(shortcut),"recreate and remove an owned shortcut");
             string bak=Path.Combine(p,Package.Backup,Package.Files[0]+".original");
             Reject(()=>Package.Run(p,true,n=>{if(n==65)throw new IOException("simulated interrupted restore");}),"interrupt restore after first swap");
             Verify(Package.Inspect(p)==Package.State.Enhanced && File.ReadAllText(script)==Package.StartText,"automatic rollback of interrupted restore");

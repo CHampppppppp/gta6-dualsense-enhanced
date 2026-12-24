@@ -1,0 +1,4613 @@
+diff --git a/apps/larp/src/rain.rs b/apps/larp/src/rain.rs
+index 911d141..967ed7d 100644
+--- a/apps/larp/src/rain.rs
++++ b/apps/larp/src/rain.rs
+@@ -24,6 +24,9 @@ const NEXT_TYPE_IDX: usize = 0x0AB4_6194;
+ const INTERP: usize = 0x0AB4_6198;
+ /// Negative values let the game sample the weather at the camera.
+ const RAIN_FX_OVERRIDE: usize = 0x09E6_FFD0;
++/// The title's live local rain level (0 dry to 1), from its cloud/precipitation
++/// simulation (`CWeather::UpdateRain`; same value as `MISC::GET_RAIN_LEVEL`).
++const RAIN_LEVEL: usize = 0x0AB4_6204;
+ 
+ /// A weather type's record.
+ const TYPE_STRIDE: usize = 0x38;
+@@ -778,6 +781,18 @@ fn valid_image(base: usize, size: usize, w: &Weather) -> bool {
+ }
+ 
+ impl Site {
++    /// The title's live local rain level (0 dry to 1), from its cloud and
++    /// precipitation simulation (the same value as `MISC::GET_RAIN_LEVEL`).
++    /// Unlike the weather schedule this follows the rain actually falling
++    /// around the camera, including local cells and the simulation's fade-in
++    /// after a weather change. Runs on the title's weather thread.
++    unsafe fn rain_haptics_level(&self) -> f32 {
++        // SAFETY: fixed f32 in the mapped title image; valid_image checked the
++        // surrounding globals at installation.
++        let level = f32::from_bits(unsafe { word(self.base + RAIN_LEVEL) });
++        if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 }
++    }
++
+     /// True only when a story mission or cutscene atmosphere manager owns weather.
+     /// Free-roam weather locks (`force_type_idx`, `override_type_idx`, `over_type_idx`,
+     /// `freeze_weather`) are intentionally allowed so player/trainer weather selection
+@@ -838,6 +853,8 @@ impl Site {
+ /// `STATE` serializes only Rust-side bookkeeping, not foreign game writers.
+ pub(crate) unsafe fn tick() {
+     let Some(site) = SITE.get() else { return };
++    let rain_level = unsafe { site.rain_haptics_level() };
++    larp_hle::modules::gameinput::set_rain_haptics(rain_level);
+     let enabled = larp_hle::settings::rain_fix().unwrap_or(site.default_on);
+     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+     // SAFETY: SITE was validated at install and the caller keeps the records live.
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 86e2448..38a45d3 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -149,6 +149,7 @@ pub enum Target {
+     /// where it does not say otherwise; a button's remap, or what one of a
+     /// DualSense Edge's back buttons presses.
+     Controller(ControllerOption),
++    DualSense { env: &'static str, default: &'static str },
+ }
+ 
+ /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
+@@ -193,6 +194,7 @@ impl Target {
+             Target::RawReflections => Some("off"),
+             Target::FirstPerson => Some("off"),
+             Target::FirstPersonFov => Some("game"),
++            Target::DualSense { default, .. } => Some(default),
+             Target::Controller(ControllerOption::Connection) => Some("auto"),
+             Target::Controller(ControllerOption::VibrationStrength) => Some("10"),
+             Target::Controller(ControllerOption::HapticsBoost) => Some("off"),
+@@ -289,7 +291,7 @@ impl Target {
+             | Target::PerfOverlay
+             | Target::StickSensitivity(_)
+             | Target::StickCurve(_)
+-            | Target::Controller(_) => false,
++            | Target::Controller(_) | Target::DualSense { .. } => false,
+         }
+     }
+ }
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 541e2f9..2fd14b6 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -850,10 +850,40 @@ fn guide_transitions(
+     Some(())
+ }
+ 
++/// The camera's pitch at the last upscaler dispatch, in degrees (up
++/// positive), as f32 bits; and when it was taken, in ms since [`LOOK_START`].
++static LOOK_PITCH: AtomicU32 = AtomicU32::new(0);
++static LOOK_AT_MS: AtomicU64 = AtomicU64::new(0);
++static LOOK_START: OnceLock<Instant> = OnceLock::new();
++
++/// Notes the camera's pitch from the title's camera (rows right, up, back;
++/// the world's up is +Z): looking along -back, its height is -back.z.
++fn note_look() {
++    let Some(camera) = CAMERA_SOURCE.get().and_then(|read| read()) else { return };
++    let up = -camera.matrix[2][2];
++    if !up.is_finite() || up.abs() > 1.001 {
++        return;
++    }
++    let pitch = up.clamp(-1.0, 1.0).asin().to_degrees();
++    let start = LOOK_START.get_or_init(Instant::now);
++    LOOK_PITCH.store(pitch.to_bits(), Relaxed);
++    LOOK_AT_MS.store(start.elapsed().as_millis() as u64 + 1, Relaxed);
++}
++
++/// How far up the camera looks, in degrees (-90 straight down, 90 straight
++/// up), as of the last upscaler dispatch; `None` without a camera hook, or
++/// when none came in the last second (menus, loading, no upscaler).
++pub fn look_pitch() -> Option<f32> {
++    let at = LOOK_AT_MS.load(Relaxed);
++    let now = LOOK_START.get()?.elapsed().as_millis() as u64 + 1;
++    (at != 0 && now.saturating_sub(at) < 1000).then(|| f32::from_bits(LOOK_PITCH.load(Relaxed)))
++}
++
+ /// The title's upscaler dispatch was answered on `list`, the host side of
+ /// `title_list`: the frame's depth and motion vectors are copied where the
+ /// dispatch stands, and its camera is read.
+ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
++    note_look();
+     let Some(epoch) = capture_epoch() else { return };
+     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 7146282..1bfb539 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -43,6 +43,7 @@ pub mod options;
+ pub mod playstation;
+ mod ps5_rumble;
+ mod ps5_trigger;
++pub(crate) mod dualsense;
+ pub(crate) mod remap;
+ mod seat;
+ pub(crate) mod sticks;
+@@ -3251,6 +3252,7 @@ impl State {
+         };
+         menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
+         let merged = sample.merge(pad, &mut self.taps, now);
++        dualsense::sample(merged.left_x, merged.left_y, merged.left_trigger);
+         self.update(devices, PAD, Some(Value::Pad(merged)), now, &mut events);
+         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+         events
+@@ -3847,6 +3849,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
+     };
+     if playstation::enabled() {
+         playstation::set_levels(feedback, left_trigger, right_trigger);
++        dualsense::impact(low, high);
+     }
+     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+     // The call returns at once, as the API's does: the levels are left for
+@@ -4301,3 +4304,6 @@ mod sdl_switch_tests {
+         }
+     }
+ }
++
++pub fn set_rain_haptics(level: f32) { dualsense::weather(level); }
++pub(crate) fn walk_magnitude() -> f32 { dualsense::walk() }
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/env.rs b/crates/larp-hle/src/modules/gameinput/dualsense/env.rs
+new file mode 100644
+index 0000000..cce9562
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/env.rs
+@@ -0,0 +1,47 @@
++//! Small readers for the DualSense effect environment switches.
++
++use std::sync::atomic::{AtomicU32, Ordering};
++
++/// A boolean environment switch: `1`, `on`, `true`, `yes` (case-insensitive).
++pub(super) fn flag(name: &str) -> bool {
++    std::env::var(name).ok().is_some_and(|v| {
++        matches!(
++            v.trim().to_ascii_lowercase().as_str(),
++            "1" | "on" | "true" | "yes"
++        )
++    })
++}
++
++/// An explicit `off`/`none`/`false`/`0` reads as off.
++pub(super) fn off(raw: &str) -> bool {
++    let t = raw.trim();
++    t == "0"
++        || t.eq_ignore_ascii_case("off")
++        || t.eq_ignore_ascii_case("none")
++        || t.eq_ignore_ascii_case("false")
++        || t.eq_ignore_ascii_case("no")
++}
++
++/// Parses a finite float from `raw` when present.
++pub(super) fn parse_f32(raw: Option<&str>) -> Option<f32> {
++    raw.and_then(|s| s.trim().parse::<f32>().ok())
++        .filter(|v| v.is_finite())
++}
++
++/// Parses an integer from `raw` when present.
++pub(super) fn parse_u64(raw: &str) -> Option<u64> {
++    raw.trim().parse::<u64>().ok()
++}
++
++/// Shared milliseconds clock from process start (the DualSense module's).
++pub(super) use larp_loader::vehicle_notch::clock_ms as now_ms;
++
++/// Loads an `f32` bit pattern atomically.
++pub(super) fn load_f32(bits: &AtomicU32) -> f32 {
++    f32::from_bits(bits.load(Ordering::Relaxed))
++}
++
++/// Stores an `f32` as bits.
++pub(super) fn store_f32(bits: &AtomicU32, value: f32) {
++    bits.store(value.to_bits(), Ordering::Relaxed);
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/gear.rs b/crates/larp-hle/src/modules/gameinput/dualsense/gear.rs
+new file mode 100644
+index 0000000..d60d4b1
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/gear.rs
+@@ -0,0 +1,353 @@
++use super::live;
++use std::sync::LazyLock;
++
++use super::super::{
++    playstation::Triggers as Title,
++    ps5_trigger::{self as trigger, Trigger},
++};
++use super::env;
++fn env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
++    std::env::var(name)
++        .ok()
++        .and_then(|s| env::parse_u64(&s))
++        .map_or(default, |v| v.clamp(min, max))
++}
++
++fn env_u8(name: &str, default: u8, min: u8, max: u8) -> u8 {
++    std::env::var(name)
++        .ok()
++        .and_then(|s| s.trim().parse::<u8>().ok())
++        .map_or(default, |v| v.clamp(min, max))
++}
++
++// ---------------------------------------------------------------------------
++// Gear-shift click
++// ---------------------------------------------------------------------------
++
++#[derive(Clone, Copy)]
++struct GearClick {
++    start: u64,
++    effect: Trigger,
++}
++static GEAR_CLICK: std::sync::Mutex<Option<GearClick>> = std::sync::Mutex::new(None);
++static GEAR_CLICK_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static GEAR_CLICK_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++const GEAR_RELEASE_MS: u64 = 70;
++const GEAR_SNAP_MS: u64 = 45;
++const GEAR_VIB_MS: u64 = 65;
++const GEAR_CLICK_COOLDOWN_MS: u64 = 150;
++const GEAR_SUSPEND_MS: u64 = 0;
++
++fn trigger_log_enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_TRIGGER_LOG") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| env::flag("LARP_DS_TRIGGER_LOG"));
++    *ENABLED
++}
++
++fn gear_click_enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_GEAR_CLICK") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| env::flag("LARP_DS_GEAR_CLICK"));
++    *ENABLED
++}
++
++fn gear_click_strength() -> u8 {
++    if let Some(v) = live::u64("LARP_DS_GEAR_CLICK_STRENGTH") {
++        return v.clamp(1, 8) as u8;
++    }
++    static VALUE: LazyLock<u8> = LazyLock::new(|| env_u8("LARP_DS_GEAR_CLICK_STRENGTH", 8, 1, 8));
++    *VALUE
++}
++
++fn gear_release_ms() -> u64 {
++    if let Some(v) = live::u64("LARP_DS_GEAR_RELEASE_MS") {
++        return v.min(500);
++    }
++    static VALUE: LazyLock<u64> =
++        LazyLock::new(|| env_u64("LARP_DS_GEAR_RELEASE_MS", GEAR_RELEASE_MS, 0, 500));
++    *VALUE
++}
++
++/// `LARP_DS_GEAR_PRESS_MS`: preload resistance before the release when the
++/// trigger already carries a title effect (default 25 ms, 0..=200).
++fn gear_press_ms() -> u64 {
++    if let Some(v) = live::u64("LARP_DS_GEAR_PRESS_MS") {
++        return v.min(200);
++    }
++    static VALUE: LazyLock<u64> = LazyLock::new(|| env_u64("LARP_DS_GEAR_PRESS_MS", 25, 0, 200));
++    *VALUE
++}
++
++fn gear_snap_ms() -> u64 {
++    if let Some(v) = live::u64("LARP_DS_GEAR_SNAP_MS") {
++        return v.min(300);
++    }
++    static VALUE: LazyLock<u64> =
++        LazyLock::new(|| env_u64("LARP_DS_GEAR_SNAP_MS", GEAR_SNAP_MS, 0, 300));
++    *VALUE
++}
++
++fn gear_vib_ms() -> u64 {
++    if let Some(v) = live::u64("LARP_DS_GEAR_VIB_MS") {
++        return v.min(300);
++    }
++    static VALUE: LazyLock<u64> =
++        LazyLock::new(|| env_u64("LARP_DS_GEAR_VIB_MS", GEAR_VIB_MS, 0, 300));
++    *VALUE
++}
++
++/// `LARP_DS_GEAR_CLICK_FREQ`: frequency (Hz) of the trigger vibration click
++/// (default 60, clamped 20..=120).
++fn gear_click_freq() -> u8 {
++    if let Some(v) = live::u64("LARP_DS_GEAR_CLICK_FREQ") {
++        return v.clamp(20, 120) as u8;
++    }
++    static VALUE: LazyLock<u8> = LazyLock::new(|| env_u8("LARP_DS_GEAR_CLICK_FREQ", 60, 20, 120));
++    *VALUE
++}
++
++fn gear_suspend_ms() -> u64 {
++    if let Some(v) = live::u64("LARP_DS_GEAR_SUSPEND_MS") {
++        return v.min(500);
++    }
++    static VALUE: LazyLock<u64> =
++        LazyLock::new(|| env_u64("LARP_DS_GEAR_SUSPEND_MS", GEAR_SUSPEND_MS, 0, 500));
++    *VALUE
++}
++
++/// One heavy trigger click: the Weapon snap (0x25) from zone 2 to the end at
++/// `LARP_DS_GEAR_CLICK_STRENGTH` (default 8). Not routed through the title's
++/// trigger strength so softening the title's resistance does not soften it.
++fn gear_click_effect() -> Trigger {
++    Trigger::Weapon {
++        start: 2,
++        end: 8,
++        strength: gear_click_strength(),
++    }
++}
++
++/// The vibration half of the gear click: a short full-strength trigger
++/// vibration pulse (0x26, all zones).
++fn gear_vibe_effect() -> Trigger {
++    Trigger::Vibration {
++        position: 0,
++        amplitude: gear_click_strength(),
++        frequency: gear_click_freq(),
++    }
++}
++
++/// Preload resistance for a trigger that already carries a title effect: a
++/// full-strength feedback wall followed by the release reads as a click at
++/// any trigger position (including a held R2 past its throttle threshold).
++fn gear_press_effect() -> Trigger {
++    Trigger::Feedback {
++        position: 0,
++        strength: gear_click_strength(),
++    }
++}
++
++fn trigger_has_effect(t: &[u8; 11]) -> bool {
++    t[0] != 0 && t[0] != 0x05
++}
++
++/// The phase of the gear snap: `Some(effect)` overrides that trigger, `None`
++/// lets the title's effect (or nothing) resume.
++fn gear_click_phase(click: &GearClick, now: u64, title_effect: bool) -> Option<Trigger> {
++    if now < click.start {
++        return None;
++    }
++    let elapsed = now - click.start;
++    let release = gear_release_ms();
++    let vib_ms = gear_vib_ms();
++    if title_effect {
++        let press = gear_press_ms();
++        if elapsed < press {
++            Some(gear_press_effect())
++        } else if elapsed < press + release {
++            Some(Trigger::Off)
++        } else if elapsed < press + release + vib_ms {
++            Some(gear_vibe_effect())
++        } else {
++            None
++        }
++    } else {
++        let snap_ms = gear_snap_ms();
++        if elapsed < release {
++            Some(Trigger::Off)
++        } else if elapsed < release + snap_ms {
++            Some(click.effect)
++        } else if elapsed < release + snap_ms + vib_ms {
++            Some(gear_vibe_effect())
++        } else if elapsed < release + snap_ms + vib_ms + gear_suspend_ms() {
++            Some(Trigger::Off)
++        } else {
++            None
++        }
++    }
++}
++
++fn enc(effect: Trigger) -> [u8; 11] {
++    trigger::encode(effect).unwrap_or(trigger::OFF)
++}
++
++/// Starts a click for a new gear-word edge, when enabled and in a vehicle.
++fn gear_click_on_edge(now: u64, left_effect: bool, right_effect: bool) {
++    let edge = super::notch::gear_edge_ms();
++    if edge == 0
++        || now.saturating_sub(edge) > 100
++        || GEAR_CLICK_EDGE.swap(edge, std::sync::atomic::Ordering::Relaxed) == edge
++    {
++        return;
++    }
++    if now.saturating_sub(GEAR_CLICK_LAST.load(std::sync::atomic::Ordering::Relaxed))
++        < GEAR_CLICK_COOLDOWN_MS
++        || !super::notch::in_player_vehicle(now)
++    {
++        return;
++    }
++    GEAR_CLICK_LAST.store(now, std::sync::atomic::Ordering::Relaxed);
++    *GEAR_CLICK
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(GearClick {
++        start: now,
++        effect: gear_click_effect(),
++    });
++    let (prev_gear, gear) = super::notch::gear_change();
++    tracing::info!(
++        prev_gear,
++        gear,
++        left_threshold = left_effect,
++        right_threshold = right_effect,
++        "gear snap: heavy trigger click"
++    );
++}
++
++fn log_title(title: Title) -> Title {
++    if trigger_log_enabled() {
++        use std::sync::Mutex;
++        static LAST: Mutex<Option<Title>> = Mutex::new(None);
++        let mut guard = LAST
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if *guard != Some(title) {
++            tracing::info!(left = ?title.left, right = ?title.right, "adaptive trigger effect");
++            *guard = Some(title);
++        }
++    }
++    title
++}
++
++/// Applies the gear-shift click and the crash trigger vibration over the
++/// title's trigger effects, before the factory intensity scale.
++pub(super) fn overlay(mut title: Title, now: u64, feedback_enabled: bool) -> Title {
++    if !feedback_enabled || !super::notch::in_vehicle_now() {
++        return title;
++    }
++    if gear_click_enabled() {
++        let left_effect = trigger_has_effect(&title.left);
++        let right_effect = trigger_has_effect(&title.right);
++        gear_click_on_edge(now, left_effect, right_effect);
++        let click = *GEAR_CLICK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if let Some(click) = click {
++            let left = gear_click_phase(&click, now, left_effect);
++            let right = gear_click_phase(&click, now, right_effect);
++            if left.is_some() || right.is_some() {
++                if let Some(effect) = left {
++                    title.left = enc(effect);
++                }
++                if let Some(effect) = right {
++                    title.right = enc(effect);
++                }
++                return log_title(title);
++            }
++        }
++    }
++    // Crash hybrid: the triggers vibrate for the first ~0.12 s of a crash
++    // (full-strength 0x26 pulse decaying with the crash envelope); the gear
++    // click takes priority.
++    if let Some((t, amp)) = super::synth::crash_state_now()
++        && t <= 0.12
++    {
++        let decay = (-t / 0.045f32).exp();
++        let amplitude = ((amp * decay * 8.0).round() as i32).clamp(1, 8) as u8;
++        let effect = enc(Trigger::Vibration {
++            position: 0,
++            amplitude,
++            frequency: 70,
++        });
++        title.left = effect;
++        title.right = effect;
++        return log_title(title);
++    }
++    log_title(title)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn gear_click_lets_go_then_clicks_then_resumes() {
++        let click = GearClick {
++            start: 1000,
++            effect: gear_click_effect(),
++        };
++        let encoded = enc(click.effect);
++        assert_eq!(encoded[0], 0x25);
++        assert_eq!(encoded[3] & 7, 7);
++        let vibe = enc(gear_vibe_effect());
++        assert_eq!(vibe[0], 0x26);
++        assert!(gear_click_phase(&click, 999, false).is_none());
++        assert_eq!(gear_click_phase(&click, 1000, false), Some(Trigger::Off));
++        assert_eq!(gear_click_phase(&click, 1069, false), Some(Trigger::Off));
++        assert_eq!(gear_click_phase(&click, 1070, false), Some(click.effect));
++        assert_eq!(gear_click_phase(&click, 1114, false), Some(click.effect));
++        assert_eq!(
++            gear_click_phase(&click, 1115, false),
++            Some(gear_vibe_effect())
++        );
++        assert_eq!(
++            gear_click_phase(&click, 1179, false),
++            Some(gear_vibe_effect())
++        );
++        assert!(gear_click_phase(&click, 1180, false).is_none());
++        assert!(gear_click_phase(&click, 999, true).is_none());
++        assert_eq!(
++            gear_click_phase(&click, 1000, true),
++            Some(gear_press_effect())
++        );
++        assert_eq!(
++            gear_click_phase(&click, 1024, true),
++            Some(gear_press_effect())
++        );
++        assert_eq!(gear_click_phase(&click, 1025, true), Some(Trigger::Off));
++        assert_eq!(gear_click_phase(&click, 1094, true), Some(Trigger::Off));
++        assert_eq!(
++            gear_click_phase(&click, 1095, true),
++            Some(gear_vibe_effect())
++        );
++        assert_eq!(
++            gear_click_phase(&click, 1159, true),
++            Some(gear_vibe_effect())
++        );
++        assert!(gear_click_phase(&click, 1160, true).is_none());
++        let press = enc(gear_press_effect());
++        assert_eq!(press[0], 0x21);
++        assert_eq!(u16::from_le_bytes([press[1], press[2]]), 0x03ff);
++    }
++}
++
++pub(super) fn reset() {
++    GEAR_CLICK_EDGE.store(
++        super::notch::gear_edge_ms(),
++        std::sync::atomic::Ordering::Relaxed,
++    );
++    *GEAR_CLICK
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/live.rs b/crates/larp-hle/src/modules/gameinput/dualsense/live.rs
+new file mode 100644
+index 0000000..fc5f0be
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/live.rs
+@@ -0,0 +1,134 @@
++//! Live overrides for the extra DualSense effect settings (`F10 -> DualSense`).
++//!
++//! The option getters read these overrides first; when unset they use their
++//! own environment/default parsing. `larp_hle::settings` sets them at start
++//! from settings.ini and whenever the F10 menu changes a value.
++
++use std::sync::atomic::{AtomicU32, Ordering};
++
++/// Environment variable names of the options this table covers.
++pub(super) const KEYS: &[&str] = &[
++    "LARP_DS_WHEEL_FREE",
++    "LARP_DS_WEAPON_PROFILE",
++    "LARP_DS_PEDAL_FILL",
++    "LARP_DS_BRAKE_END",
++    "LARP_DS_GEAR_CLICK",
++    "LARP_DS_CRASH_FLOOR",
++    "LARP_DS_CRASH_CLASSIC",
++    "LARP_DS_GAIT_STEP",
++    "LARP_DS_STEP_PULSE",
++    "LARP_DS_SPRINT_PULSE",
++    "LARP_DS_STEP_FREQ",
++    "LARP_DS_STEP_STEREO",
++    "LARP_DS_STEP_SURFACE",
++    "LARP_DS_SFX_STEP",
++    "LARP_DS_RAIN",
++    "LARP_DS_RAIN_IN_VEHICLE",
++    "LARP_DS_RAIN_LOOK_UP",
++];
++
++// F10 labels, reset and a new installation all use the same source.
++// Leave explicit environment overrides to the existing parsers.
++fn recommended(key: &str) -> Option<f32> {
++    use larp_game::settings::Target;
++    crate::settings::enhanced::EXTRA.iter().find_map(|def| {
++        let Target::DualSense { env, default } = def.target else {
++            return None;
++        };
++        if env != key {
++            return None;
++        }
++        def.choices
++            .iter()
++            .find(|c| c.text == default)
++            .map(|c| c.value as f32)
++    })
++}
++
++static DEFAULTS: std::sync::LazyLock<[Option<f32>; KEYS.len()]> = std::sync::LazyLock::new(|| {
++    std::array::from_fn(|i| {
++        let key = KEYS[i];
++        if std::env::var_os(key).is_some() {
++            None
++        } else {
++            recommended(key)
++        }
++    })
++});
++
++const UNSET: u32 = u32::MAX;
++static VALUES: [AtomicU32; KEYS.len()] = [const { AtomicU32::new(UNSET) }; KEYS.len()];
++
++fn slot(key: &str) -> Option<usize> {
++    KEYS.iter().position(|k| *k == key)
++}
++
++/// Stores a live override (`None` clears it back to the environment/default).
++pub(super) fn set(key: &str, value: Option<f64>) {
++    let Some(i) = slot(key) else { return };
++    let bits = match value {
++        Some(v) if v.is_finite() => (v as f32).to_bits(),
++        _ => UNSET,
++    };
++    VALUES[i].store(bits, Ordering::Relaxed);
++}
++
++fn raw(key: &str) -> Option<f32> {
++    let i = slot(key)?;
++    let bits = VALUES[i].load(Ordering::Relaxed);
++    if bits != UNSET {
++        return Some(f32::from_bits(bits));
++    }
++    DEFAULTS[i]
++}
++
++/// A numeric override in f32.
++pub(super) fn f32(key: &str) -> Option<f32> {
++    raw(key)
++}
++
++/// An integer override (rounded to u64).
++pub(super) fn u64(key: &str) -> Option<u64> {
++    raw(key).map(|v| v.round() as u64)
++}
++
++/// A boolean override (non-zero is on).
++pub(super) fn flag(key: &str) -> Option<bool> {
++    raw(key).map(|v| v != 0.0)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_public_preset_uses_real_menu_choices() {
++        for key in KEYS {
++            assert!(recommended(key).is_some(), "{key}");
++        }
++        for (key, expected) in [
++            ("LARP_DS_STEP_PULSE", 0.02),
++            ("LARP_DS_SPRINT_PULSE", 0.04),
++            ("LARP_DS_STEP_FREQ", 30.0),
++            ("LARP_DS_RAIN", 0.008),
++            ("LARP_DS_RAIN_IN_VEHICLE", 1.0),
++            ("LARP_DS_GEAR_CLICK", 1.0),
++            ("LARP_DS_CRASH_FLOOR", 0.72),
++            ("LARP_DS_STEP_STEREO", 1.0),
++        ] {
++            assert_eq!(recommended(key), Some(expected), "{key}");
++        }
++    }
++
++    #[test]
++    fn explicit_off_wins_and_reset_returns_to_the_configured_baseline() {
++        let key = "LARP_DS_RAIN";
++        let baseline = DEFAULTS[slot(key).unwrap()];
++        set(key, Some(0.0));
++        assert_eq!(raw(key), Some(0.0));
++        set(key, Some(0.003));
++        assert_eq!(raw(key), Some(0.003));
++        set(key, None);
++        assert_eq!(raw(key), baseline);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/mod.rs b/crates/larp-hle/src/modules/gameinput/dualsense/mod.rs
+new file mode 100644
+index 0000000..4eb17f3
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/mod.rs
+@@ -0,0 +1,319 @@
++//! Additive DualSense effects. No transport, device ownership, routing, button
++//! remap, light bar, speaker, base motor mixing or independent gain here.
++mod env;
++mod gear;
++mod live;
++pub(crate) mod native_mix;
++mod rain;
++mod surface;
++mod synth;
++mod weapon;
++use super::{
++    playstation::Triggers,
++    ps5_trigger::{self as t, Trigger},
++};
++use larp_loader::vehicle_notch as vehicle;
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
++
++mod notch {
++    pub(super) use larp_loader::vehicle_notch::{
++        gear_change, gear_edge_ms, in_vehicle as in_vehicle_now, vehicle_class,
++    };
++    pub(super) fn in_player_vehicle(_: u64) -> bool {
++        in_vehicle_now()
++    }
++}
++static BASE: AtomicUsize = AtomicUsize::new(0);
++static WALK: AtomicU32 = AtomicU32::new(0);
++static WHEEL: AtomicBool = AtomicBool::new(false);
++static BRAKE: AtomicBool = AtomicBool::new(false);
++static TAIL: AtomicU64 = AtomicU64::new(0);
++
++pub(super) fn install(addr: usize) {
++    if BASE.swap(addr, Release) == 0 {
++        tracing::info!("DualSense Enhanced 0.9.2: native controller path + event layers");
++    }
++}
++fn base() -> usize {
++    BASE.load(Acquire)
++}
++pub(super) fn ready() -> bool {
++    base() != 0 && super::haptics::has_dualsense()
++}
++fn active() -> bool {
++    ready()
++        && super::Feedback::current().enabled()
++        && super::haptics::playing()
++        && super::seat::now().gameplay
++}
++pub(crate) fn apply_live(key: &str, v: Option<f64>) {
++    live::set(key, v);
++}
++pub(super) fn walk() -> f32 {
++    f32::from_bits(WALK.load(Relaxed))
++}
++// Collect motion on the game input thread, never in the audio callback.
++static XY: AtomicU64 = AtomicU64::new(u64::MAX);
++static GAIT: AtomicU64 = AtomicU64::new(u64::MAX);
++fn pair(p: Option<[f32; 2]>) -> u64 {
++    p.map_or(u64::MAX, |[x, y]| {
++        u64::from(x.to_bits()) << 32 | u64::from(y.to_bits())
++    })
++}
++fn unpack(p: &AtomicU64) -> Option<[f32; 2]> {
++    let v = p.load(Relaxed);
++    (v != u64::MAX).then(|| [f32::from_bits((v >> 32) as u32), f32::from_bits(v as u32)])
++}
++pub(super) fn sample(x: f32, y: f32, brake: f32) {
++    if !ready() {
++        return;
++    }
++    // Follow the game wheel itself, including remapped controls.
++    WHEEL.store(
++        !vehicle::in_vehicle() && crate::mouselook::radial_wheel_active(),
++        Relaxed,
++    );
++    let mag = (x * x + y * y).sqrt().clamp(0., 1.);
++    WALK.store(mag.to_bits(), Relaxed);
++    if mag > 0.08 && active() && !vehicle::in_vehicle() {
++        XY.store(pair(crate::vehicle::local_player_xy()), Relaxed);
++        let gait = if synth::gait_step_enabled() {
++            crate::vehicle::gait_foot_phase()
++        } else {
++            None
++        };
++        GAIT.store(pair(gait.map(|(l, r)| [l, r])), Relaxed);
++    } else {
++        XY.store(u64::MAX, Relaxed);
++        GAIT.store(u64::MAX, Relaxed);
++    }
++    if brake >= 0.92 {
++        BRAKE.store(true, Relaxed);
++    } else if brake < 0.85 {
++        BRAKE.store(false, Relaxed);
++    }
++}
++pub(super) fn weather(level: f32) {
++    if active() {
++        surface::poll_from_weather_thread();
++        rain::set_rain_from_weather(level);
++    }
++}
++pub(super) fn reset() {
++    native_mix::reset();
++    BRAKE.store(false, Relaxed);
++    WHEEL.store(false, Relaxed);
++    gear::reset();
++    TAIL.store(0, Relaxed);
++    synth::reset_impact();
++    rain::clear();
++}
++pub(super) fn impact(low: f32, high: f32) {
++    if ready()
++        && super::seat::now().gameplay
++        && vehicle::in_vehicle()
++        && !super::other_pad_in_use()
++        && low.is_finite()
++        && high.is_finite()
++    {
++        synth::note_rumble_levels(low, high);
++    }
++}
++pub(crate) fn impact_floor() -> u16 {
++    if active() {
++        synth::crash_classic_speed().unwrap_or(0)
++    } else {
++        0
++    }
++}
++pub(super) fn pending() -> bool {
++    if !active() {
++        return false;
++    }
++    let now = env::now_ms();
++    if rain::playing()
++        || synth::crash_state(now).is_some()
++        || walk() > 0.08 && !vehicle::in_vehicle()
++    {
++        TAIL.store(now.saturating_add(350), Relaxed);
++        return true;
++    }
++    now < TAIL.load(Relaxed)
++}
++fn effect(e: Trigger) -> [u8; 11] {
++    t::encode(e).unwrap_or_default()
++}
++fn fill(mut raw: Triggers, driving: bool, brake_end: bool, group: u32, hash: u32) -> Triggers {
++    // Keep the title's existing notch, brake and aim. An empty side can
++    // carry the pedal when reversing or coasting.
++    if driving {
++        let pedal = effect(Trigger::Feedback {
++            position: 0,
++            strength: 1,
++        });
++        let pedals = live::flag("LARP_DS_PEDAL_FILL").unwrap_or(true);
++        if pedals && raw.right[0] == 0 {
++            raw.right = pedal;
++        }
++        if pedals && raw.left[0] == 0 {
++            raw.left = pedal;
++        } else if brake_end
++            && live::flag("LARP_DS_BRAKE_END").unwrap_or(true)
++            && raw.left[0] == 0x21
++        {
++            let zones = t::zone_levels(&raw.left);
++            if zones[..3] == [0; 3] && zones[3..].iter().any(|v| *v > 0) {
++                raw.left = effect(weapon::BRAKE_END);
++            }
++        }
++    } else if !live::flag("LARP_DS_WEAPON_PROFILE").unwrap_or(true) {
++        return raw;
++    } else if raw.right[0] == 0 {
++        if let Some(pin) = weapon::idle_r2(group, hash) {
++            raw.right = effect(pin);
++        }
++    } else if let Some(p) = weapon::weapon_profile(group) {
++        // An identified gun adds only a group-specific break or burst.
++        // Unknown groups and all other effect kinds pass through.
++        if raw.right[0] == 0x25 {
++            raw.right = effect(p.r2);
++        } else if raw.right[0] == 0x26
++            && let Some((amp, hz)) = p.fire
++        {
++            let start = u16::from_le_bytes([raw.right[1], raw.right[2]]).trailing_zeros();
++            if start < 10 {
++                raw.right = effect(Trigger::Vibration {
++                    position: start as u8,
++                    amplitude: amp,
++                    frequency: hz.unwrap_or(raw.right[9]),
++                });
++            }
++        }
++    }
++    raw
++}
++pub(super) fn supplement(raw: Triggers) -> Triggers {
++    if !ready() {
++        return raw;
++    }
++    let seat = super::seat::now();
++    if !seat.gameplay {
++        return raw;
++    }
++    let driving = match seat.place {
++        crate::vehicle::TriggerPlace::Driving => true,
++        crate::vehicle::TriggerPlace::OnFoot => false,
++        crate::vehicle::TriggerPlace::Unsure => return raw,
++    };
++    if !driving && WHEEL.load(Relaxed) && live::flag("LARP_DS_WHEEL_FREE").unwrap_or(true) {
++        return Triggers::default();
++    }
++    let enriched = fill(
++        raw,
++        driving,
++        BRAKE.load(Relaxed),
++        larp_loader::weapon_key::group(),
++        larp_loader::weapon_key::hash(),
++    );
++    if driving {
++        gear::overlay(enriched, env::now_ms(), true)
++    } else {
++        enriched
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn unknown_weapon_and_idle_keep_the_title_bytes() {
++        let native = Triggers {
++            left: effect(Trigger::Feedback {
++                position: 3,
++                strength: 4,
++            }),
++            right: effect(Trigger::Weapon {
++                start: 2,
++                end: 8,
++                strength: 2,
++            }),
++        };
++        assert_eq!(fill(native, false, false, 0, 0), native);
++        assert_eq!(
++            fill(
++                native,
++                false,
++                false,
++                weapon::group::THROWN,
++                weapon::GRENADES[0]
++            ),
++            native
++        );
++        assert_eq!(
++            fill(Triggers::default(), false, false, 0, 0),
++            Triggers::default()
++        );
++    }
++    #[test]
++    fn preserve_native_pedals_and_add_only_the_end_event() {
++        let native = Triggers {
++            left: effect(Trigger::MultiFeedback([0, 0, 0, 1, 2, 3, 4, 5, 5, 6])),
++            right: effect(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 0, 3, 0, 0])),
++        };
++        assert_eq!(fill(native, true, false, 0, 0), native);
++        let end = fill(native, true, true, 0, 0);
++        assert_eq!(end.left, effect(weapon::BRAKE_END));
++        assert_eq!(end.right, native.right);
++        let off = t::Intensity::OFF;
++        for side in [end.left, fill(Triggers::default(), true, false, 0, 0).right] {
++            assert_ne!(side, [0; 11]);
++            assert_eq!(t::scale_encoded(side, off), [0; 11]);
++        }
++    }
++    #[test]
++    fn profiles_follow_the_weapon_and_leave_aim_alone() {
++        let native = Triggers {
++            left: effect(Trigger::Feedback {
++                position: 5,
++                strength: 3,
++            }),
++            right: effect(Trigger::Vibration {
++                position: 4,
++                amplitude: 2,
++                frequency: 11,
++            }),
++        };
++        let rifle = fill(native, false, false, weapon::group::RIFLE, 0);
++        let smg = fill(native, false, false, weapon::group::SMG, 0);
++        assert_eq!((rifle.right[9], smg.right[9]), (10, 14));
++        assert_eq!(rifle.left, native.left);
++        let pin = fill(
++            Triggers::default(),
++            false,
++            false,
++            weapon::group::THROWN,
++            weapon::GRENADES[0],
++        );
++        assert_eq!(pin.right[0], 0x25);
++        assert_eq!(t::scale_encoded(pin.right, t::Intensity::OFF), [0; 11]);
++    }
++    #[test]
++    fn no_extra_layer_without_a_supported_pad() {
++        assert_eq!(supplement(Triggers::default()), Triggers::default());
++        assert!(!pending());
++        assert_eq!(impact_floor(), 0);
++    }
++    #[test]
++    fn all_extra_controls_have_live_slots() {
++        use larp_game::settings::Target;
++        let extra = crate::settings::enhanced::EXTRA;
++        assert_eq!(extra.len(), live::KEYS.len());
++        for def in extra {
++            assert!(!def.in_profiles() && !def.at_launch());
++            assert!(def.target.layer_default().is_some());
++            if let Target::DualSense { env, .. } = def.target {
++                assert!(live::KEYS.contains(&env), "{}", def.key);
++            }
++        }
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/native_mix.rs b/crates/larp-hle/src/modules/gameinput/dualsense/native_mix.rs
+new file mode 100644
+index 0000000..bcba8f0
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/native_mix.rs
+@@ -0,0 +1,617 @@
++//! Mix #3695's environmental effects after #3451 dequeues raw 48 kHz
++//! PadHaptics, before the selected USB or Bluetooth output applies gain.
++//! The title may skip silent groups. The active transport supplies that
++//! missing time as zero samples, so rain and footsteps can still play.
++
++use super::super::haptics::{
++    FRAME, GROUP_BUFFERS, GROUP_CHANNELS, GROUP_COUNT, GROUP_SIZE, GROUPS, MANAGER,
++};
++use super::{env, rain, surface, synth};
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++const RATE: u32 = 48_000;
++const STEP_FRAMES: i64 = RATE as i64 * 70 / 1000;
++const SFX_MIX: usize = 0xaa3_6932;
++
++static MIX: Mutex<Option<Mix>> = Mutex::new(None);
++static RESET: AtomicBool = AtomicBool::new(false);
++
++/// Forget the previous connection's pending footfall, wind-down and drops.
++pub(crate) fn reset() {
++    RESET.store(true, Ordering::Release);
++}
++
++/// Each output request is one contiguous span of stereo samples. Allow a
++/// partial USB buffer and a complete 1024-frame Bluetooth packet. Never
++/// hold the ring lock during detection or wait for a previous transport.
++pub(crate) fn render(block: &mut [[f32; 2]]) {
++    if block.is_empty() || super::base() == 0 {
++        return;
++    }
++    let Ok(mut guard) = MIX.try_lock() else {
++        return;
++    };
++    let now = env::now_ms();
++    if RESET.swap(false, Ordering::AcqRel)
++        || guard
++            .as_ref()
++            .is_some_and(|m| now.saturating_sub(m.last_ms) > 200)
++    {
++        *guard = None;
++    }
++    let mix = guard.get_or_insert_with(|| Mix::new(now));
++    mix.last_ms = now;
++    mix.mix(block, now);
++}
++
++/// Feed the stair-step fallback only from the validated SFX Mix group.
++///
++/// # Safety
++/// The caller is in this title build's mixer output step, with the image
++/// still mapped and the current group buffers alive for all FRAME samples.
++pub(crate) unsafe fn note_sfx(base: usize, group: usize) {
++    if base == 0
++        || base != super::base()
++        || group == 0
++        || !(synth::sfx_step_enabled() || synth::sfx_diag_enabled())
++    {
++        return;
++    }
++    // SAFETY: the validated title build, and only its current SFX group.
++    unsafe {
++        if group_with_id(base, SFX_MIX) == Some(group) {
++            take_sfx(group);
++        }
++    }
++}
++
++/// The mix group whose u16 index lives at `base + id_offset`, once the title
++/// has made it.
++///
++/// # Safety
++/// The title image is mapped at `base`.
++unsafe fn group_with_id(base: usize, id_offset: usize) -> Option<usize> {
++    // SAFETY: the image's globals; the manager and its groups live while
++    // its mixer runs.
++    unsafe {
++        let manager = std::ptr::read_volatile((base + MANAGER) as *const usize);
++        if manager == 0 {
++            return None;
++        }
++        let id = std::ptr::read_volatile((base + id_offset) as *const u16);
++        let count = std::ptr::read_volatile((manager + GROUP_COUNT) as *const u32);
++        let groups = std::ptr::read_volatile((manager + GROUPS) as *const usize);
++        (id != 0xffff && u32::from(id) < count && groups != 0)
++            .then(|| groups + usize::from(id) * GROUP_SIZE)
++    }
++}
++
++/// Inspects the `SFX Mix` group's 16 channels on the mixer thread: computes
++/// broadband RMS, high-frequency first-difference energy and peak over the
++/// 256-frame block (no allocation, no locks), optionally logs a diagnostic
++/// line, and while on foot + moving runs the footstep onset detector.
++///
++/// # Safety
++/// `group` is the title's `SFX Mix` group, during its output step.
++unsafe fn take_sfx(group: usize) {
++    // SAFETY: fields of the title's group; its channel buffers hold FRAME floats.
++    unsafe {
++        let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
++        let channels = channels.min(16);
++        if channels == 0 {
++            return;
++        }
++        let mut energy = 0.0f32;
++        let mut hf = 0.0f32;
++        let mut peak = 0.0f32;
++        let mut used = 0usize;
++        for c in 0..channels {
++            let p = std::ptr::read_volatile(
++                (group + GROUP_BUFFERS + c * std::mem::size_of::<usize>()) as *const *const f32,
++            );
++            if p.is_null() {
++                continue;
++            }
++            let buf = std::slice::from_raw_parts(p, FRAME);
++            let mut prev = buf[0];
++            for &x in buf {
++                energy += x * x;
++                let d = x - prev;
++                hf += d * d;
++                prev = x;
++                let a = x.abs();
++                if a > peak {
++                    peak = a;
++                }
++            }
++            used += 1;
++        }
++        if used == 0 {
++            return;
++        }
++        let n = (used * FRAME) as f32;
++        let rms = (energy / n).sqrt();
++        let hf = (hf / n).sqrt();
++        super::synth::note_sfx_block(rms, hf, peak);
++    }
++}
++
++/// Audio fallback used whenever the animation-gait channels are not
++/// advancing (e.g. stair locomotion): an SFX-Mix onset PLL with a free
++/// cadence timer. It runs beside the gait detector only after gait has
++/// been silent while moving.
++struct StepFallback {
++    have_phase: bool,
++    period_ms: f64,
++    next_step_ms: f64,
++    last_pulse_ms: f64,
++    last_accepted_onset_ms: f64,
++    pulsed_this_cycle: bool,
++    step_seen: u64,
++    side: i8,
++}
++
++impl StepFallback {
++    fn new() -> Self {
++        Self {
++            have_phase: false,
++            period_ms: 0.0,
++            next_step_ms: 0.0,
++            last_pulse_ms: f64::NEG_INFINITY,
++            last_accepted_onset_ms: 0.0,
++            pulsed_this_cycle: false,
++            step_seen: synth::step_sync_seq(),
++            side: 0,
++        }
++    }
++
++    /// Swallows detected onsets while the gait path is driving.
++    fn parked(&mut self) {
++        self.have_phase = false;
++        self.next_step_ms = 0.0;
++        self.last_pulse_ms = f64::NEG_INFINITY;
++        self.last_accepted_onset_ms = 0.0;
++        self.pulsed_this_cycle = false;
++        self.step_seen = synth::step_sync_seq();
++    }
++
++    /// Advances the fallback; returns (amplitude, side) when a step fires.
++    fn tick(
++        &mut self,
++        moving: bool,
++        now_f: f64,
++        expected_ms: f64,
++        pulse_amp: f32,
++        stereo: bool,
++    ) -> Option<(f32, i8)> {
++        if !moving {
++            self.have_phase = false;
++            self.next_step_ms = 0.0;
++            self.last_pulse_ms = f64::NEG_INFINITY;
++            self.pulsed_this_cycle = false;
++            self.step_seen = synth::step_sync_seq();
++            return None;
++        }
++        if !self.have_phase {
++            self.have_phase = true;
++            self.period_ms = expected_ms;
++            self.next_step_ms = now_f + expected_ms;
++            self.last_accepted_onset_ms = 0.0;
++            self.last_pulse_ms = f64::NEG_INFINITY;
++            self.pulsed_this_cycle = false;
++            self.step_seen = synth::step_sync_seq();
++        }
++        let mut fired = None;
++        if synth::sfx_step_enabled() {
++            let seq = synth::step_sync_seq();
++            if seq != self.step_seen {
++                self.step_seen = seq;
++                let onset_ms = synth::sfx_last_onset_ms() as f64;
++                if onset_ms > 0.0 {
++                    let dt = onset_ms - self.last_accepted_onset_ms;
++                    let fresh = self.last_accepted_onset_ms == 0.0 || dt > expected_ms * 1.7;
++                    let predicted = self.next_step_ms;
++                    let delta = onset_ms - predicted;
++                    let near = delta >= -(self.period_ms.max(expected_ms * 0.8) * 0.35)
++                        && delta <= self.period_ms.max(expected_ms * 0.8) * 0.60;
++                    if fresh || near {
++                        if !fresh {
++                            let measured = if dt >= expected_ms * 0.45 && dt <= expected_ms * 1.8 {
++                                dt
++                            } else {
++                                self.period_ms
++                            };
++                            self.period_ms = (self.period_ms * 0.60 + measured * 0.40)
++                                .clamp(expected_ms * 0.55, expected_ms * 1.75);
++                        } else {
++                            self.period_ms = expected_ms;
++                        }
++                        self.last_accepted_onset_ms = onset_ms;
++                        if !self.pulsed_this_cycle
++                            && onset_ms - self.last_pulse_ms >= self.period_ms * 0.55
++                        {
++                            fired = Some((
++                                pulse_amp,
++                                synth::next_fallback_side(&mut self.side, stereo),
++                            ));
++                            self.last_pulse_ms = onset_ms;
++                        }
++                        self.pulsed_this_cycle = false;
++                        self.next_step_ms = onset_ms + self.period_ms;
++                    }
++                }
++            }
++        }
++        if now_f >= self.next_step_ms {
++            if fired.is_none() && now_f - self.last_pulse_ms >= self.period_ms * 0.35 {
++                fired = Some((pulse_amp, synth::next_fallback_side(&mut self.side, stereo)));
++                self.last_pulse_ms = now_f;
++                self.pulsed_this_cycle = true;
++            }
++            let mut n = 0;
++            while self.next_step_ms <= now_f && n < 4 {
++                self.next_step_ms += self.period_ms;
++                n += 1;
++            }
++            if self.last_accepted_onset_ms == 0.0
++                || now_f - self.last_accepted_onset_ms > expected_ms * 1.6
++            {
++                self.period_ms += (expected_ms - self.period_ms) * 0.2;
++            }
++        }
++        fired
++    }
++}
++
++struct Mix {
++    step_age: i64,
++    fallback: StepFallback,
++    last_step_fire_ms: f64,
++    active_amp: f32,
++    active_soft: bool,
++    settle_due_ms: f64,
++    settle_amp: f32,
++    was_moving: bool,
++    gait_prev: [f32; 2],
++    gait_rising: [bool; 2],
++    gait_last_ms: [f64; 2],
++    gait_last_any_ms: f64,
++    last_moving_ms: f64,
++    pos_last: Option<[f32; 2]>,
++    pos_last_ms: u64,
++    pos_speed: f32,
++    step_side: i8,
++    settle_side: i8,
++    patter: rain::Patter,
++    last_ms: u64,
++}
++impl Mix {
++    fn new(now: u64) -> Self {
++        Self {
++            step_age: -1,
++            fallback: StepFallback::new(),
++            last_step_fire_ms: f64::NEG_INFINITY,
++            active_amp: 0.0,
++            active_soft: false,
++            settle_due_ms: -1.0,
++            settle_amp: 0.0,
++            was_moving: false,
++            gait_prev: [0.0; 2],
++            gait_rising: [false; 2],
++            gait_last_ms: [f64::NEG_INFINITY; 2],
++            gait_last_any_ms: f64::NEG_INFINITY,
++            last_moving_ms: f64::NEG_INFINITY,
++            pos_last: None,
++            pos_last_ms: 0,
++            pos_speed: 0.0,
++            step_side: -1,
++            settle_side: -1,
++            patter: rain::Patter::new(now ^ 0x165667b19e3779f9),
++            last_ms: now,
++        }
++    }
++
++    fn footsteps(&mut self, synth_env: &synth::SynthEnv, now_ms: u64) {
++        let step_amp = synth_env.step_amp;
++        let sprint_amp = synth_env.sprint_amp;
++        let sprint_thresh = synth_env.sprint_thresh;
++        let step_thresh = synth_env.step_thresh;
++        let gait_enabled = synth_env.gait_enabled;
++        let step_stereo = synth_env.step_stereo;
++        let step_swap_lr = synth_env.step_swap_lr;
++        let on_foot = (step_amp > 0.0 || sprint_amp > 0.0)
++            && !super::notch::in_vehicle_now()
++            && matches!(
++                super::super::seat::now().place,
++                crate::vehicle::TriggerPlace::OnFoot
++            );
++        let mag = if on_foot {
++            super::super::walk_magnitude()
++        } else {
++            0.0
++        };
++        let now_f = now_ms as f64;
++        // Sample the player's real position every 80 ms: footsteps
++        // only fire while the character is actually moving or in
++        // the short settle window after stopping, never from idle
++        // crouch/cover animations or pushing against a wall.
++        if !on_foot {
++            self.pos_last = None;
++            self.pos_speed = 0.0;
++        } else if let Some(p) = super::unpack(&super::XY) {
++            match self.pos_last {
++                Some(q) if now_ms.saturating_sub(self.pos_last_ms) >= 80 => {
++                    let dt = now_ms.saturating_sub(self.pos_last_ms) as f32 / 1000.0;
++                    let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
++                    self.pos_speed = if dt > 0.0 { d / dt } else { 0.0 };
++                    self.pos_last = Some(p);
++                    self.pos_last_ms = now_ms;
++                }
++                Some(_) => {}
++                None => {
++                    self.pos_last = Some(p);
++                    self.pos_last_ms = now_ms;
++                }
++            }
++        } else {
++            self.pos_last = None;
++            self.pos_speed = 0.0;
++        }
++        let input_moving = on_foot && mag >= step_thresh;
++        let moving = input_moving && (self.pos_last.is_none() || self.pos_speed > 0.25);
++        if moving {
++            self.last_moving_ms = now_f;
++        }
++        let gait_fire_window = moving || now_f - self.last_moving_ms <= 600.0;
++        let pulse_amp = if mag >= sprint_thresh {
++            sprint_amp
++        } else {
++            step_amp
++        };
++        let expected_ms = 1000.0 / f64::from(synth::step_rate_hz(mag, step_thresh));
++        if !on_foot {
++            self.gait_prev = [0.0; 2];
++            self.gait_rising = [false; 2];
++            self.gait_last_ms = [f64::NEG_INFINITY; 2];
++            self.gait_last_any_ms = f64::NEG_INFINITY;
++            self.last_moving_ms = f64::NEG_INFINITY;
++        }
++        let gait_phase = if gait_enabled && on_foot {
++            super::unpack(&super::GAIT).map(|[l, r]| (l, r))
++        } else {
++            None
++        };
++        if let Some((gx, gy)) = gait_phase {
++            // Exact animation-driven footsteps: positive peaks of
++            // the two antiphase leg-swing channels mark footfalls.
++            let vals = [gx, gy];
++            let mut gait_fired: Option<(f32, i8)> = None;
++            for (i, v) in vals.into_iter().enumerate() {
++                let prev = self.gait_prev[i];
++                if v < 0.10 {
++                    self.gait_rising[i] = false;
++                }
++                if v > 0.25 && v >= prev {
++                    self.gait_rising[i] = true;
++                }
++                if self.gait_rising[i] && v < prev {
++                    self.gait_rising[i] = false;
++                    if gait_fire_window
++                        && now_f - self.gait_last_ms[i] > 180.0
++                        && now_f - self.gait_last_any_ms > 150.0
++                    {
++                        self.gait_last_ms[i] = now_f;
++                        self.gait_last_any_ms = now_f;
++                        let amp = if mag >= sprint_thresh {
++                            sprint_amp
++                        } else {
++                            step_amp
++                        };
++                        gait_fired =
++                            Some((amp, synth::gait_step_side(i, step_stereo, step_swap_lr)));
++                    }
++                }
++                self.gait_prev[i] = v;
++            }
++            // Stairs (or any clip that does not move those two
++            // channels) leave gait silent: once the expected beat
++            // has passed with no gait peak, the SFX-Mix onset PLL
++            // and cadence fallback take over until gait returns.
++            let stale_ms = (expected_ms * 1.6).clamp(450.0, 800.0);
++            let gait_stale = moving && now_f - self.gait_last_any_ms > stale_ms;
++            if let Some((amp, side)) = gait_fired {
++                if now_f - self.last_step_fire_ms >= 90.0 {
++                    self.step_age = 0;
++                    self.active_amp = amp;
++                    self.active_soft = surface::step_soft_now();
++                    self.step_side = side;
++                    self.last_step_fire_ms = now_f;
++                }
++                self.fallback.parked();
++                self.settle_due_ms = -1.0;
++                self.was_moving = moving;
++            } else if gait_stale {
++                self.settle_due_ms = -1.0;
++                self.was_moving = true;
++                if let Some((amp, side)) =
++                    self.fallback
++                        .tick(true, now_f, expected_ms, pulse_amp, step_stereo)
++                {
++                    if now_f - self.last_step_fire_ms >= 90.0 {
++                        self.step_age = 0;
++                        self.active_amp = amp;
++                        self.active_soft = surface::step_soft_now();
++                        self.step_side = side;
++                        self.last_step_fire_ms = now_f;
++                    }
++                }
++            } else {
++                self.fallback
++                    .tick(false, now_f, expected_ms, pulse_amp, step_stereo);
++                self.settle_due_ms = -1.0;
++                self.was_moving = moving;
++            }
++        } else if moving {
++            self.was_moving = true;
++            self.settle_due_ms = -1.0;
++            if let Some((amp, side)) =
++                self.fallback
++                    .tick(true, now_f, expected_ms, pulse_amp, step_stereo)
++            {
++                if now_f - self.last_step_fire_ms >= 90.0 {
++                    self.step_age = 0;
++                    self.active_amp = amp;
++                    self.active_soft = surface::step_soft_now();
++                    self.step_side = side;
++                    self.last_step_fire_ms = now_f;
++                }
++            }
++        } else {
++            if self.was_moving && on_foot {
++                let gain = synth_env.settle_gain;
++                if gain > 0.0 {
++                    self.settle_amp = step_amp * gain;
++                    self.settle_side = self.step_side;
++                    self.settle_due_ms = now_f + synth_env.settle_ms as f64;
++                }
++            }
++            self.was_moving = false;
++            self.fallback
++                .tick(false, now_f, expected_ms, pulse_amp, step_stereo);
++            if !on_foot {
++                self.step_age = -1;
++                self.active_soft = false;
++                self.settle_due_ms = -1.0;
++                self.step_side = -1;
++                self.settle_side = -1;
++            }
++            if self.settle_due_ms >= 0.0 && on_foot && now_f >= self.settle_due_ms {
++                self.step_age = 0;
++                self.active_amp = self.settle_amp;
++                self.active_soft = surface::step_soft_now();
++                self.step_side = self.settle_side;
++                self.settle_due_ms = -1.0;
++            }
++        }
++    }
++
++    fn mix(&mut self, block: &mut [[f32; 2]], now_ms: u64) {
++        let peak = block
++            .iter()
++            .fold(0.0_f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
++        // The factory transport applies gain after this mix.
++        synth::note_haptics_block(peak);
++        let cfg = synth::SynthEnv::load();
++        self.footsteps(&cfg, now_ms);
++
++        let rain = if rain::playing() {
++            rain::note_played();
++            (rain::level(), rain::strength())
++        } else {
++            (0.0, 0.0)
++        };
++        let crash = synth::crash_state(now_ms);
++        with_rain(block, &mut self.patter, rain, |i, raw, mut extra| {
++            add_step(
++                &mut self.step_age,
++                self.step_side,
++                self.active_amp,
++                self.active_soft,
++                &mut extra,
++                cfg.step_freq,
++            );
++            if let Some((start, amp)) = crash {
++                let v = synth::crash_coil_sample(start + i as f32 / RATE as f32, amp, 1.0);
++                extra[0] += v;
++                extra[1] += v;
++            }
++            for c in 0..2 {
++                raw[c] += extra[c]; // One shared, downstream factory gain.
++            }
++        });
++    }
++}
++
++fn with_rain(
++    block: &mut [[f32; 2]],
++    patter: &mut rain::Patter,
++    (level, strength): (f32, f32),
++    mut sample: impl FnMut(usize, &mut [f32; 2], [f32; 2]),
++) {
++    for (part, samples) in block.chunks_mut(FRAME).enumerate() {
++        let mut extra = [[0.0; 2]; FRAME];
++        patter.add(&mut extra[..samples.len()], level, strength);
++        for (i, (raw, &layer)) in samples.iter_mut().zip(&extra).enumerate() {
++            sample(part * FRAME + i, raw, layer);
++        }
++    }
++}
++
++fn add_step(age: &mut i64, side: i8, amp: f32, soft: bool, extra: &mut [f32; 2], freq: f32) {
++    if *age < 0 {
++        return;
++    }
++    let t = *age as f32 / RATE as f32;
++    let v = synth::step_sample(t, freq, amp, soft);
++    if side != 1 {
++        extra[0] += v;
++    }
++    if side != 0 {
++        extra[1] += v;
++    }
++    *age += 1;
++    if *age >= STEP_FRAMES {
++        *age = -1;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn cadence_does_not_fire_while_idle_or_immediately_after_stopping() {
++        let mut fallback = StepFallback::new();
++        assert!(fallback.tick(false, 400.0, 250.0, 0.06, true).is_none());
++        assert!(fallback.tick(true, 450.0, 250.0, 0.06, true).is_none());
++        assert!(fallback.tick(true, 700.0, 250.0, 0.06, true).is_some());
++        assert!(fallback.tick(false, 950.0, 250.0, 0.06, true).is_none());
++        assert!(fallback.tick(true, 1000.0, 250.0, 0.06, true).is_none());
++    }
++
++    #[test]
++    fn short_usb_buffers_and_full_bluetooth_packets_have_continuous_time() {
++        let mut native = rain::Patter::new(17);
++        let mut reference = rain::Patter::new(17);
++        for len in [1, 17, 255, 256, 257, 1024, 1025, 4096] {
++            let mut want = vec![[0.0; 2]; len];
++            let mut got = want.clone();
++            reference.add(&mut want, 1.0, 0.05);
++            let mut next = 0;
++            with_rain(&mut got, &mut native, (1.0, 0.05), |i, raw, layer| {
++                assert_eq!(i, next);
++                next += 1;
++                *raw = layer;
++            });
++            assert_eq!(next, len);
++            assert_eq!(got, want);
++        }
++    }
++
++    #[test]
++    fn one_footfall_is_stereo_directed_and_stops() {
++        let mut age = 0;
++        let mut right = 0f32;
++        for _ in 0..STEP_FRAMES {
++            let mut frame = [0.0; 2];
++            add_step(&mut age, 1, 0.06, false, &mut frame, 60.0);
++            assert_eq!(frame[0], 0.0);
++            right = right.max(frame[1].abs());
++        }
++        assert!(right > 0.0);
++        assert_eq!(age, -1);
++        let mut tail = [0.0; 2];
++        add_step(&mut age, 1, 0.06, false, &mut tail, 60.0);
++        assert_eq!(tail, [0.0; 2]);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/rain.rs b/crates/larp-hle/src/modules/gameinput/dualsense/rain.rs
+new file mode 100644
+index 0000000..0d688b8
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/rain.rs
+@@ -0,0 +1,624 @@
++//! Rain on the DualSense's actuators: soft, random taps, as drops on the pad,
++//! as many as the rain is heavy. Mixed into what the haptics player sends,
++//! before the factory gain, silence when it is dry, sheltered or paused.
++//!
++//! The rain level comes from the title's live local rain (`CWeather::UpdateRain`,
++//! the value `MISC::GET_RAIN_LEVEL` returns), so it follows the cloud and
++//! precipitation simulation around the camera instead of the weather schedule.
++//! Overhead cover is tested with the title's own collision shape test straight
++//! up from the player, so roofs, bridges and interiors silence the taps while
++//! open sky lets them through.
++//!
++//! Ported from FloridaWeatherFix's DualSense rain haptics (kGierek's
++//! integration: weather level, vehicle shelter, camera look-up
++//! option) into the PS5-parity `dualsense` module.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::sync::{LazyLock, Mutex};
++
++use super::live;
++use super::{env, notch};
++
++/// The pad's rate.
++const RATE: f32 = 48_000.0;
++/// Most drops sounding at once.
++const MOST: usize = 24;
++
++/// How heavy the rain falls now (0 dry to 1), as f32 bits: set from the
++/// weather (`apps/larp` `rain`), played as [`Patter`] taps.
++static RAIN_LEVEL: AtomicU32 = AtomicU32::new(0);
++/// Whether the rain's first taps were logged.
++static RAIN_PLAYED: AtomicU32 = AtomicU32::new(0);
++
++/// `LARP_DS_RAIN`: `off`/`0`, `light`/`1` (0.003), `medium`/`2` (0.008,
++/// default in the source F10 option), `hard`/`3` (0.018), or a raw float in
++/// `0..=0.5`. Default `off` here, to keep all new behaviour off unless set.
++/// Values are pre-gain: the haptics player multiplies them by the synthetic
++/// gain (24 dB in the recommended tune), so the old 0.02/0.06/0.12 made light
++/// rain a full-scale rumble.
++fn rain_strength() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_RAIN") {
++        return v.clamp(0.0, 0.5);
++    }
++    static VALUE: LazyLock<f32> = LazyLock::new(|| {
++        let Ok(raw) = std::env::var("LARP_DS_RAIN") else {
++            return 0.0;
++        };
++        let t = raw.trim();
++        if t.is_empty() || env::off(t) {
++            return 0.0;
++        }
++        match t.to_ascii_lowercase().as_str() {
++            "light" => 0.003,
++            "medium" => 0.008,
++            "hard" => 0.018,
++            _ => match t.parse::<f32>() {
++                Ok(v) if v.is_finite() && v > 0.0 => v.clamp(0.0, 0.5),
++                _ => 0.0,
++            },
++        }
++    });
++    *VALUE
++}
++
++/// `LARP_DS_RAIN_IN_VEHICLE`: `off`/`0` no rain in vehicles, `open`/`1`
++/// only open vehicles (motorcycles, bicycles, boats; default), `all`/`2`
++/// rain in every vehicle.
++fn rain_in_vehicle() -> u8 {
++    if let Some(v) = live::u64("LARP_DS_RAIN_IN_VEHICLE") {
++        return v.min(2) as u8;
++    }
++    static VALUE: LazyLock<u8> = LazyLock::new(|| {
++        match std::env::var("LARP_DS_RAIN_IN_VEHICLE")
++            .ok()
++            .map(|v| v.trim().to_ascii_lowercase())
++            .as_deref()
++        {
++            Some("off" | "0" | "none" | "false") => 0,
++            Some("all" | "2" | "true" | "on") => 2,
++            _ => 1,
++        }
++    });
++    *VALUE
++}
++
++/// `LARP_DS_RAIN_LOOK_UP`: `off`/`0` (default), `little`/`1` (15 deg),
++/// `high`/`2` (40 deg).
++fn rain_look_up() -> u8 {
++    if let Some(v) = live::u64("LARP_DS_RAIN_LOOK_UP") {
++        return v.min(2) as u8;
++    }
++    static VALUE: LazyLock<u8> = LazyLock::new(|| {
++        match std::env::var("LARP_DS_RAIN_LOOK_UP")
++            .ok()
++            .map(|v| v.trim().to_ascii_lowercase())
++            .as_deref()
++        {
++            Some("little" | "1" | "low") => 1,
++            Some("high" | "2") => 2,
++            _ => 0,
++        }
++    });
++    *VALUE
++}
++
++fn open_vehicle(class: u8) -> bool {
++    matches!(class, 8 | 13 | 14)
++}
++
++/// Title globals / functions for the overhead cover probe (build 1.0.2.1).
++const LOCAL_PLAYER: usize = 0x0AB5_6E38;
++const ENTITY_TYPE_PED: u8 = 3;
++const PACKED_POSITION: usize = 0x70;
++const PACKED_SECTOR: usize = 0x7C;
++/// `SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE` implementation.
++const SHAPE_PROBE: usize = 0x0447_E110;
++/// `SHAPETEST::GET_SHAPE_TEST_RESULT` implementation.
++const SHAPE_RESULT: usize = 0x01AB_A1A0;
++/// The title's global native mutex and its lock/unlock helpers (as its shape
++/// test native stubs take them).
++const SCRIPT_MUTEX: usize = 0x0AAD_44E0;
++const LOCK_MUTEX: usize = 0x4B40;
++const UNLOCK_MUTEX: usize = 0x4D9_DAB0;
++
++#[repr(C, align(16))]
++#[derive(Clone, Copy)]
++pub(super) struct ProbeVec(pub [f32; 4]);
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(super) struct EntityHandle(pub [u64; 2]);
++
++type ShapeProbeFn = unsafe extern "system" fn(
++    start: *const ProbeVec,
++    end: *const ProbeVec,
++    flags: i32,
++    ignore_entity: *const EntityHandle,
++    mode: i32,
++) -> i32;
++type ShapeResultFn = unsafe extern "system" fn(
++    handle: i32,
++    hit: *mut i32,
++    end: *mut ProbeVec,
++    normal: *mut ProbeVec,
++    entity: *mut EntityHandle,
++    include_material: bool,
++) -> u32;
++
++/// The local player's ped pointer and world position, read from the title's
++/// ped pool slot (`+0x70` local f32 xyz, `+0x7c` sector: low i16 x, high i16 y;
++/// world = local + 32 × sector).
++pub(super) fn local_player_pose(base: usize) -> Option<(usize, [f32; 3])> {
++    if base == 0 {
++        return None;
++    }
++    // SAFETY: fixed title globals, pointer checked before each read; all reads
++    // are plain aligned fields of the live local player ped.
++    unsafe {
++        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned() as usize;
++        if player < 0x1_0000 || (player >> 47) != 0 || (player & 3) != 0 {
++            return None;
++        }
++        if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
++            return None;
++        }
++        let x = ((player + PACKED_POSITION) as *const f32).read_unaligned();
++        let y = ((player + PACKED_POSITION + 4) as *const f32).read_unaligned();
++        let z = ((player + PACKED_POSITION + 8) as *const f32).read_unaligned();
++        let sector = ((player + PACKED_SECTOR) as *const u32).read_unaligned();
++        let sx = f32::from((sector & 0xffff) as u16 as i16);
++        let sy = f32::from((sector >> 16) as u16 as i16);
++        let pos = [x + 32.0 * sx, y + 32.0 * sy, z];
++        pos.iter().all(|v| v.is_finite()).then_some((player, pos))
++    }
++}
++
++pub(super) fn local_player_position(base: usize) -> Option<[f32; 3]> {
++    local_player_pose(base).map(|(_, pos)| pos)
++}
++
++/// Runs `f` holding the title's global native mutex (the shape test stubs do
++/// the same). The lock is recursive for the title thread.
++pub(super) unsafe fn with_native_lock<R>(base: usize, f: impl FnOnce() -> R) -> R {
++    // SAFETY: mapped title functions for this exact build, with its mutex.
++    unsafe {
++        let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK_MUTEX);
++        let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK_MUTEX);
++        let mutex = base + SCRIPT_MUTEX;
++        lock(mutex);
++        let result = f();
++        unlock(mutex);
++        result
++    }
++}
++
++/// Submits a synchronous line probe straight up from `pos` and returns its
++/// handle (0 if the query could not be made).
++fn submit_roof_probe(base: usize, pos: [f32; 3]) -> i32 {
++    let start = ProbeVec([pos[0], pos[1], pos[2] + 2.0, 0.0]);
++    let end = ProbeVec([pos[0], pos[1], pos[2] + 50.0, 0.0]);
++    let ignore = EntityHandle([0; 2]);
++    // SAFETY: the validated title function; `start`/`end` are 16-byte aligned
++    // packed Vector3s, `ignore` a zeroed entity handle (none).
++    unsafe {
++        let probe: ShapeProbeFn = std::mem::transmute(base + SHAPE_PROBE);
++        with_native_lock(base, || probe(&start, &end, -1, &ignore, 7))
++    }
++}
++
++/// Polls a shape test result: `(status, hit, hit_z)`.
++fn poll_roof_probe(base: usize, handle: i32) -> (u32, bool, f32) {
++    let mut hit: i32 = 0;
++    let mut end = ProbeVec([0.0; 4]);
++    let mut normal = ProbeVec([0.0; 4]);
++    let mut entity = EntityHandle([0; 2]);
++    // SAFETY: the validated title function; all out pointers are aligned and
++    // live through the call.
++    unsafe {
++        let result: ShapeResultFn = std::mem::transmute(base + SHAPE_RESULT);
++        let status = with_native_lock(base, || {
++            result(handle, &mut hit, &mut end, &mut normal, &mut entity, false)
++        });
++        (status, hit != 0, end.0[2])
++    }
++}
++
++struct CoverState {
++    handle: i32,
++    submitted_ms: u64,
++    next_probe_ms: u64,
++    covered: bool,
++    clear_streak: u8,
++    failed_logged: bool,
++}
++
++static COVER: Mutex<CoverState> = Mutex::new(CoverState {
++    handle: 0,
++    submitted_ms: 0,
++    next_probe_ms: 0,
++    covered: false,
++    clear_streak: 0,
++    failed_logged: false,
++});
++
++/// How often the overhead cover probe runs while rain is falling.
++const PROBE_INTERVAL_MS: u64 = 120;
++
++/// Whether the title's collision world has something solid straight above the
++/// local player (a roof, bridge, ceiling, overhang). Re-probes every
++/// [`PROBE_INTERVAL_MS`] and keeps the previous answer between probes;
++/// clearing needs two clear probes in a row so an edge doesn't flicker.
++fn roof_cover(base: usize, enabled: bool) -> bool {
++    let Some(pos) = local_player_position(base) else {
++        let mut state = COVER.lock().unwrap_or_else(|e| e.into_inner());
++        state.covered = false;
++        state.clear_streak = 0;
++        state.next_probe_ms = 0;
++        return false;
++    };
++    if !enabled {
++        let mut state = COVER.lock().unwrap_or_else(|e| e.into_inner());
++        state.covered = false;
++        state.clear_streak = 0;
++        state.next_probe_ms = 0;
++        return false;
++    }
++    let now = env::now_ms();
++    let mut state = COVER.lock().unwrap_or_else(|e| e.into_inner());
++    let apply = |state: &mut CoverState, hit: bool, hit_z: f32| {
++        if hit {
++            let was = state.covered;
++            state.covered = true;
++            state.clear_streak = 0;
++            if !was {
++                tracing::info!(hit_z, "rain haptics: covered overhead");
++            }
++        } else if state.covered {
++            state.clear_streak = state.clear_streak.saturating_add(1);
++            if state.clear_streak >= 2 {
++                state.covered = false;
++                state.clear_streak = 0;
++                tracing::info!("rain haptics: open sky");
++            }
++        } else {
++            state.clear_streak = 0;
++        }
++    };
++    if state.handle != 0 {
++        let (status, hit, hit_z) = poll_roof_probe(base, state.handle);
++        match status {
++            2 => {
++                state.handle = 0;
++                apply(&mut state, hit, hit_z);
++            }
++            0 => state.handle = 0,
++            _ => {
++                if now.saturating_sub(state.submitted_ms) > 1000 {
++                    state.handle = 0;
++                }
++            }
++        }
++    }
++    if state.handle == 0 && now >= state.next_probe_ms {
++        let handle = submit_roof_probe(base, pos);
++        state.next_probe_ms = now.saturating_add(PROBE_INTERVAL_MS);
++        if handle == 0 {
++            if !state.failed_logged {
++                state.failed_logged = true;
++                tracing::warn!(
++                    "rain haptics: roof probe unavailable; rain plays without cover check"
++                );
++            }
++            state.covered = false;
++            state.clear_streak = 0;
++        } else {
++            state.handle = handle;
++            state.submitted_ms = now;
++            let (status, hit, hit_z) = poll_roof_probe(base, handle);
++            match status {
++                2 => {
++                    state.handle = 0;
++                    apply(&mut state, hit, hit_z);
++                }
++                0 => state.handle = 0,
++                _ => {}
++            }
++        }
++    }
++    state.covered
++}
++
++/// The title camera's pitch, if available, and the look-up boost threshold
++/// (degrees) with its multiplier. Returns `(threshold, boost)` for a mode.
++fn look_up_rule(mode: u8) -> Option<(f32, f32)> {
++    match mode {
++        1 => Some((15.0, 1.5)),
++        2 => Some((40.0, 2.0)),
++        _ => None,
++    }
++}
++
++/// Applies the look-up option to the rain level: unlike the old gate this
++/// boosts the level while the camera looks up and leaves it untouched
++/// otherwise. `was_up` adds 3 degrees of hysteresis.
++fn apply_look_up(level: f32, mode: u8, pitch: Option<f32>, was_up: bool) -> (f32, bool) {
++    let Some((threshold, boost)) = look_up_rule(mode) else {
++        return (level, false);
++    };
++    let Some(pitch) = pitch else {
++        return (level, false);
++    };
++    let up = if was_up {
++        pitch > threshold - 3.0
++    } else {
++        pitch >= threshold
++    };
++    let level = if up { (level * boost).min(1.0) } else { level };
++    (level, up)
++}
++
++static LOOK_UP_ACTIVE: AtomicBool = AtomicBool::new(false);
++static NO_PITCH_LOGGED: AtomicBool = AtomicBool::new(false);
++
++fn level_now() -> f32 {
++    env::load_f32(&RAIN_LEVEL)
++}
++
++/// The stored, already gated rain level (0 dry to 1).
++pub(super) fn level() -> f32 {
++    level_now()
++}
++
++/// Whether the rain's taps play now (it rains on the player, the option on).
++pub(super) fn playing() -> bool {
++    level_now() > 0.0 && rain_strength() > 0.0
++}
++
++/// The loudest rain tap the option asks for (0: off).
++pub(super) fn strength() -> f32 {
++    rain_strength()
++}
++
++/// The title's live local rain level (0 dry to 1), gated for shelter, cover,
++/// pause and the optional camera look-up boost. Called from the title's
++/// weather thread.
++pub(super) fn set_rain_from_weather(level: f32) {
++    let strength = rain_strength();
++    if strength <= 0.0 {
++        env::store_f32(&RAIN_LEVEL, 0.0);
++        return;
++    }
++    let level = if level.is_finite() {
++        level.clamp(0.0, 1.0)
++    } else {
++        0.0
++    };
++    // In a vehicle: none, only open ones, or all.
++    let in_vehicle = notch::in_vehicle_now();
++    let class = notch::vehicle_class();
++    let open = class.is_some_and(open_vehicle);
++    let vehicle_sheltered = in_vehicle
++        && match rain_in_vehicle() {
++            0 => true,
++            1 => !open,
++            _ => false,
++        };
++    // Closed vehicles are sheltered; there is no reliable underwater flag
++    // (the ped byte tried earlier toggles with camera/visibility and muted
++    // rain near the character), so on-foot swimming keeps the rain.
++    let sheltered = vehicle_sheltered;
++    // Paused, in a menu or the map, or loading: no rain on the pad.
++    let paused = !crate::vehicle::playing() || crate::mouselook::menu_or_paused().is_some();
++    // Optional look-up boost: raises the level while looking up, never gates
++    // rain off when looking level or down.
++    let mode = rain_look_up();
++    let pitch = if mode != 0 {
++        let pitch = larp_gpu::dlssfg::look_pitch();
++        if pitch.is_none() && !paused && !NO_PITCH_LOGGED.swap(true, Ordering::Relaxed) {
++            tracing::info!("rain haptics: no camera pitch (no upscaler?), look-up boost inactive");
++        }
++        pitch
++    } else {
++        None
++    };
++    let was_up = LOOK_UP_ACTIVE.load(Ordering::Relaxed);
++    let (level, up) = apply_look_up(level, mode, pitch, was_up);
++    if LOOK_UP_ACTIVE.swap(up, Ordering::Relaxed) != up {
++        tracing::info!(up, pitch, mode, "rain haptics: look-up boost");
++    }
++    // The title's collision world straight above the player: roofs, bridges,
++    // ceilings and overhangs block the rain. An open vehicle is tested from
++    // the rider; a closed vehicle's roof is handled by Rain in vehicles.
++    let base = super::base();
++    let roof_check = !paused && !sheltered && (!in_vehicle || open) && level > 0.0;
++    let covered = if roof_check && base != 0 && strength > 0.0 {
++        roof_cover(base, true)
++    } else {
++        if base != 0 && strength > 0.0 {
++            let _ = roof_cover(base, false);
++        }
++        false
++    };
++    let raw_level = level;
++    let level = if sheltered || paused || covered {
++        0.0
++    } else {
++        level
++    };
++    // Log every change of the raw level (in twentieths) or of the gating
++    // flags while the option is on, so a silent spell shows which gate did it.
++    static SHOWN: AtomicU32 = AtomicU32::new(u32::MAX);
++    let shown = (raw_level.clamp(0.0, 1.0) * 20.0).round() as u32;
++    let flags = u32::from(sheltered)
++        | (u32::from(paused) << 1)
++        | (u32::from(covered) << 2)
++        | (u32::from(in_vehicle) << 3)
++        | (u32::from(open) << 4)
++        | (u32::from(up) << 5);
++    let key = shown | (flags << 8);
++    if SHOWN.swap(key, Ordering::Relaxed) != key && rain_strength() > 0.0 {
++        tracing::info!(
++            raw_level,
++            level,
++            sheltered,
++            covered,
++            paused,
++            in_vehicle,
++            vehicle_class = ?class,
++            open_vehicle = open,
++            pitch = ?pitch,
++            look_up = up,
++            "rain haptics: rain on the pad"
++        );
++    }
++    env::store_f32(&RAIN_LEVEL, level);
++}
++
++/// Logs the first rain taps played once.
++pub(super) fn note_played() {
++    if RAIN_PLAYED.swap(1, Ordering::Relaxed) == 0 {
++        tracing::info!(
++            rain_level = level_now(),
++            rain = rain_strength(),
++            "rain haptics: first taps played"
++        );
++    }
++}
++
++/// One drop: a short, fast-fading tap.
++#[derive(Clone, Copy, Debug)]
++struct Drop {
++    phase: f32,
++    step: f32,
++    amp: f32,
++    fade: f32,
++    left: f32,
++    right: f32,
++}
++
++/// The taps of the rain, kept from one block to the next.
++pub(super) struct Patter {
++    seed: u64,
++    drops: Vec<Drop>,
++}
++
++impl Patter {
++    pub(super) fn new(seed: u64) -> Self {
++        Self {
++            seed: seed | 1,
++            drops: Vec::with_capacity(MOST),
++        }
++    }
++
++    /// A number in 0..1 (xorshift).
++    fn next(&mut self) -> f32 {
++        let mut x = self.seed;
++        x ^= x << 13;
++        x ^= x >> 7;
++        x ^= x << 17;
++        self.seed = x;
++        (x >> 40) as f32 / (1u64 << 24) as f32
++    }
++
++    /// Adds the rain to `out`: `level` how heavy it falls (0 dry to 1),
++    /// `strength` the loudest tap (0 off).
++    pub(super) fn add(&mut self, out: &mut [[f32; 2]], level: f32, strength: f32) {
++        let level = level.clamp(0.0, 1.0);
++        if level <= 0.0 || strength <= 0.0 {
++            self.drops.clear();
++            return;
++        }
++        // From a drizzle's few taps a second to a downpour's many.
++        let per_sample = (10.0 + 40.0 * level) / RATE;
++        for frame in out.iter_mut() {
++            if self.drops.len() < MOST && self.next() < per_sample {
++                let freq = 110.0 + 110.0 * self.next();
++                let tau = (0.010 + 0.020 * self.next()) * RATE;
++                let pan = self.next();
++                let amp = strength * (0.35 + 0.65 * self.next()) * (0.3 + 0.7 * level);
++                self.drops.push(Drop {
++                    phase: 0.0,
++                    step: std::f32::consts::TAU * freq / RATE,
++                    amp,
++                    fade: (-1.0 / tau).exp(),
++                    left: 1.0 - 0.7 * pan,
++                    right: 0.3 + 0.7 * pan,
++                });
++            }
++            let (mut l, mut r) = (0.0, 0.0);
++            for d in &mut self.drops {
++                let s = d.amp * d.phase.sin();
++                l += s * d.left;
++                r += s * d.right;
++                d.phase += d.step;
++                d.amp *= d.fade;
++            }
++            self.drops.retain(|d| d.amp > 0.0005);
++            frame[0] = (frame[0] + l).clamp(-1.0, 1.0);
++            frame[1] = (frame[1] + r).clamp(-1.0, 1.0);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn energy(level: f32, strength: f32) -> (f32, f32) {
++        let mut patter = Patter::new(7);
++        let mut out = vec![[0.0f32; 2]; 48_000];
++        patter.add(&mut out, level, strength);
++        let sum: f32 = out.iter().map(|f| f[0].abs() + f[1].abs()).sum();
++        let peak = out
++            .iter()
++            .map(|f| f[0].abs().max(f[1].abs()))
++            .fold(0.0, f32::max);
++        (sum, peak)
++    }
++
++    #[test]
++    fn dry_or_off_is_silent() {
++        assert_eq!(energy(0.0, 0.2).0, 0.0);
++        assert_eq!(energy(0.8, 0.0).0, 0.0);
++    }
++
++    #[test]
++    fn heavier_rain_taps_more_and_stays_in_range() {
++        let (drizzle, _) = energy(0.1, 0.15);
++        let (downpour, peak) = energy(1.0, 0.15);
++        assert!(drizzle > 0.0);
++        assert!(downpour > 3.0 * drizzle, "{downpour} vs {drizzle}");
++        assert!(peak <= 1.0);
++        assert!(energy(1.0, 0.3).0 > downpour);
++    }
++
++    #[test]
++    fn it_adds_to_what_plays() {
++        let mut patter = Patter::new(3);
++        let mut out = vec![[0.5f32; 2]; 4800];
++        patter.add(&mut out, 0.0, 0.2);
++        assert!(out.iter().all(|f| f == &[0.5, 0.5]));
++    }
++
++    #[test]
++    fn look_up_boost_raises_level_without_gating() {
++        // Off leaves the level alone at every pitch.
++        assert_eq!(apply_look_up(0.5, 0, Some(60.0), false), (0.5, false));
++        // Looking level/down keeps the rain playing (the old gate zeroed it).
++        assert_eq!(apply_look_up(0.5, 1, Some(5.0), false), (0.5, false));
++        assert_eq!(apply_look_up(0.5, 2, Some(-20.0), false), (0.5, false));
++        // Above the threshold the level is boosted, never above 1.
++        assert_eq!(apply_look_up(0.5, 1, Some(20.0), false), (0.75, true));
++        assert_eq!(apply_look_up(0.25, 2, Some(45.0), false), (0.5, true));
++        assert_eq!(apply_look_up(0.5, 2, Some(60.0), false), (1.0, true));
++        // Hysteresis keeps the boost until 3 degrees below the threshold.
++        assert_eq!(apply_look_up(0.5, 1, Some(13.0), true), (0.75, true));
++        assert_eq!(apply_look_up(0.5, 1, Some(11.0), true), (0.5, false));
++        // No camera pitch leaves the level unchanged.
++        assert_eq!(apply_look_up(0.5, 2, None, false), (0.5, false));
++    }
++}
++
++pub(super) fn clear() {
++    env::store_f32(&RAIN_LEVEL, 0.0);
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/surface.rs b/crates/larp-hle/src/modules/gameinput/dualsense/surface.rs
+new file mode 100644
+index 0000000..42d964c
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/surface.rs
+@@ -0,0 +1,554 @@
++//! Ground material for surface-aware synthetic footsteps: a two-way class,
++//! hard (fallback/default: tarmac, concrete, metal, wood, unknown) or soft
++//! (grass, mud, dirt, sand, snow, gravel, leaves, water and cloth), probed
++//! from the title's collision world.
++//!
++//! The weather thread polls the shape-test material hash every
++//! [`PROBE_INTERVAL_MS`] while on foot in gameplay and the option is on,
++//! using the same title native lock as the rain cover probe. A material hash
++//! is resolved to its name from the title's material table; softness follows
++//! the ground-family name tokens (with the hash list below as fallback). The
++//! haptics player reads the class atomically when a step fires.
++
++use std::sync::LazyLock;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU32, Ordering};
++
++use super::env;
++use super::live;
++use super::rain::{self, EntityHandle, ProbeVec};
++
++/// Hard ground: the default and fallback class.
++pub(super) const HARD: u32 = 0;
++/// Soft ground: grass, mud, loose terrain and other fitting surfaces.
++pub(super) const SOFT: u32 = 1;
++
++/// `SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE` impl (1.0.2.1).
++const SHAPE_PROBE: usize = 0x0447_E110;
++/// `GET_SHAPE_TEST_RESULT_INCLUDING_MATERIAL` impl: writes the resolved
++/// material hash as its fifth argument.
++const SHAPE_RESULT_MATERIAL: usize = 0x0448_3120;
++/// Builds a 16-byte entity handle from a ped pointer (`(ped, out, 2)`).
++const MAKE_ENTITY_HANDLE: usize = 0x002A_6520;
++/// The title's material manager pointer global (`+0x10` u16 mask, `+0x18`
++/// u32 count, `+0x1c` u32 stride, `+0x20` table; entry name pointer at
++/// `table + index * stride + 0x18`; the name's lower-case joaat is the hash).
++const MATERIAL_MANAGER: usize = 0x0A9B_33C0;
++
++type ShapeProbeFn = unsafe extern "system" fn(
++    start: *const ProbeVec,
++    end: *const ProbeVec,
++    flags: i32,
++    ignore_entity: *const EntityHandle,
++    mode: i32,
++) -> i32;
++type ShapeResultMaterialFn = unsafe extern "system" fn(
++    handle: i32,
++    hit: *mut i32,
++    end: *mut ProbeVec,
++    normal: *mut ProbeVec,
++    material_hash: *mut u32,
++    entity: *mut EntityHandle,
++) -> u32;
++type MakeEntityHandleFn = unsafe extern "system" fn(ped: usize, out: *mut EntityHandle, kind: i32);
++
++/// Material hashes (`joaat_lower` of the manager's material name) whose
++/// footsteps use the soft effect; everything else is hard.
++const SOFT_MATERIALS: &[(&str, u32)] = &[
++    ("DEFORM_MUD_DRY", 0xaa39_1697),
++    ("DEFORM_MUD_GRASS", 0xfab5_1874),
++    ("DEFORM_MUD_STICKY", 0xef03_5b2f),
++    ("DEFORM_MUD_WET", 0x6afa_0a2f),
++    ("DEFORM_QUICKSAND", 0xabc6_4ca4),
++    ("DEFORM_SAND_DRY", 0x58f8_da94),
++    ("DEFORM_SNOW", 0xf0a8_090b),
++    ("DISPLAY_FEATHER", 0x388e_0e13),
++    ("INT_CLOTH", 0x781c_4292),
++    ("LIQ_WATER", 0x520b_f466),
++    ("OBJ_FABRIC_CLOTH", 0xfe4a_8c92),
++    ("PATH_DIRT_TRACK", 0x6c70_dca9),
++    ("PATH_GRAVEL", 0x2e20_c734),
++    ("PATH_SAND_TRACK", 0x6226_2be9),
++    ("POM_MUD", 0xfc7a_6169),
++    ("ROAD_GRAVEL", 0x8529_61fe),
++    ("SUBMERGED_MUD", 0x2f1f_5026),
++    ("TERRAIN_GRASS_GOLF", 0x9421_80d9),
++    ("TERRAIN_GRASS_GOLF_FAIRWAY", 0xf35b_4a28),
++    ("TERRAIN_GRASS_GOLF_GREEN", 0x1b38_bfb0),
++    ("TERRAIN_GRASS_MINI_GOLF", 0xd685_8387),
++    ("TERRAIN_GRASS_SHORT", 0x9afc_2efd),
++    ("TERRAIN_GRAVEL_MEDIUM", 0xb1bc_8493),
++    ("TERRAIN_GRAVEL_SMALL", 0x1000_9370),
++    ("TERRAIN_LEAVES", 0xcc01_935d),
++    ("TERRAIN_MUD_HARD", 0x7fe2_6a77),
++    ("TERRAIN_MUD_SOFT", 0x5f53_fafd),
++    ("TERRAIN_MULCH_ORANGE", 0x2372_30e5),
++    ("TERRAIN_SNOW_COMPACT", 0xf728_8f7c),
++    ("TRACK_SAND_LOOSE", 0xff74_82a1),
++];
++
++/// Name tokens of soft ground materials (the manager stores names
++/// lowercased with `_` separators, e.g. `terrain_grass_short`,
++/// `terrain_leaves`, `terrain_gravel_small`/`_medium`; matching is
++/// case-insensitive, so uppercase test names work too).
++const SOFT_NAME_TOKENS: &[&str] = &[
++    "GRASS",
++    "MUD",
++    "DIRT",
++    "SAND",
++    "GRAVEL",
++    "SNOW",
++    "LEAVES",
++    "LEAF",
++    "MULCH",
++    "QUICKSAND",
++    "CLOTH",
++    "FEATHER",
++    "WATER",
++    "FOLIAGE",
++    "NEEDLES",
++    "SOIL",
++    "EARTH",
++];
++
++/// Whether a material name belongs to the soft ground class.
++pub(super) fn is_soft_name(name: &str) -> bool {
++    name.split('_').any(|token| {
++        SOFT_NAME_TOKENS
++            .iter()
++            .any(|soft| token.eq_ignore_ascii_case(soft))
++    })
++}
++
++/// Whether `material_hash` (with its resolved `name`, if the title table
++/// answered) belongs to the soft ground class.
++pub(super) fn is_soft_material(material_hash: u32, name: Option<&str>) -> bool {
++    if material_hash == 0 {
++        return false;
++    }
++    match name {
++        Some(name) => is_soft_name(name),
++        None => SOFT_MATERIALS
++            .iter()
++            .any(|&(_, hash)| hash == material_hash),
++    }
++}
++
++fn ptr_ok(addr: usize) -> bool {
++    addr >= 0x1_0000 && (addr >> 47) == 0
++}
++
++/// Resolves a material hash to the manager's material name (joaat_lower of
++/// the lower-cased name); `None` if the table cannot be read or has no match.
++fn material_name(base: usize, material_hash: u32) -> Option<String> {
++    if base == 0 || material_hash == 0 {
++        return None;
++    }
++    // SAFETY: fixed title global; the manager, table and name pointers are
++    // checked for plausible user-space addressing and lengths before reads.
++    unsafe {
++        let manager = ((base + MATERIAL_MANAGER) as *const usize).read_unaligned();
++        if !ptr_ok(manager) {
++            return None;
++        }
++        let count = ((manager + 0x18) as *const u32).read_unaligned();
++        let stride = ((manager + 0x1c) as *const u32).read_unaligned();
++        let table = ((manager + 0x20) as *const usize).read_unaligned();
++        if count == 0 || count > 16_384 || stride < 0x20 || stride > 0x400 || !ptr_ok(table) {
++            return None;
++        }
++        let len = (stride as usize).checked_mul(count as usize)?;
++        if !ptr_ok(table.checked_add(len.checked_sub(1)?)?) {
++            return None;
++        }
++        for i in 0..count as usize {
++            let entry = table + i * stride as usize;
++            let name_ptr = ((entry + 0x18) as *const usize).read_unaligned();
++            if !ptr_ok(name_ptr) {
++                continue;
++            }
++            let mut buf = [0u8; 96];
++            let mut n = 0usize;
++            while n < buf.len() {
++                let b = *((name_ptr + n) as *const u8);
++                if b == 0 {
++                    break;
++                }
++                if !(0x20..=0x7e).contains(&b) {
++                    n = 0;
++                    break;
++                }
++                buf[n] = b;
++                n += 1;
++            }
++            if n == 0 || n == buf.len() {
++                continue;
++            }
++            let Ok(name) = std::str::from_utf8(&buf[..n]) else {
++                continue;
++            };
++            if joaat_lower(name) == material_hash {
++                return Some(name.to_owned());
++            }
++        }
++    }
++    None
++}
++
++/// Standard GTA joaat of the lower-cased material name (the manager's
++/// `0x04FC21D0` hash helper).
++fn joaat_lower(name: &str) -> u32 {
++    let mut h = 0u32;
++    for b in name.bytes() {
++        let b = b.to_ascii_lowercase();
++        h = h.wrapping_add(u32::from(b));
++        h = h.wrapping_add(h << 10);
++        h ^= h >> 6;
++    }
++    h = h.wrapping_add(h << 3);
++    h ^= h >> 11;
++    h.wrapping_add(h << 15)
++}
++
++/// `LARP_DS_STEP_SURFACE`: material-aware footsteps on/off (default on).
++pub(super) fn enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_STEP_SURFACE") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> =
++        LazyLock::new(|| match std::env::var("LARP_DS_STEP_SURFACE") {
++            Ok(raw) => !env::off(&raw),
++            Err(_) => true,
++        });
++    *ENABLED
++}
++
++static SURFACE_CLASS: AtomicU32 = AtomicU32::new(HARD);
++
++/// Whether the last ground probe was a soft material (false = hard/default).
++pub(super) fn is_soft() -> bool {
++    SURFACE_CLASS.load(Ordering::Relaxed) == SOFT
++}
++
++fn set_hard() {
++    SURFACE_CLASS.store(HARD, Ordering::Relaxed);
++}
++
++/// How often the downward ground probe runs.
++const PROBE_INTERVAL_MS: u64 = 250;
++
++struct SurfaceState {
++    handle: i32,
++    submitted_ms: u64,
++    next_probe_ms: u64,
++    last_hash: u32,
++    last_name: Option<String>,
++    last_soft: bool,
++    known: bool,
++    logged: bool,
++    failed_logged: bool,
++}
++
++static STATE: Mutex<SurfaceState> = Mutex::new(SurfaceState {
++    handle: 0,
++    submitted_ms: 0,
++    next_probe_ms: 0,
++    last_hash: 0,
++    last_name: None,
++    last_soft: false,
++    known: false,
++    logged: false,
++    failed_logged: false,
++});
++
++/// Updates the stored class from a probe's material hash (0: no/unusable hit
++/// -> hard fallback), resolving the manager's material name when the hash
++/// changes and logging the first result, name changes and class changes.
++fn apply_material(state: &mut SurfaceState, base: usize, material_hash: u32) {
++    let changed = !state.known || state.last_hash != material_hash;
++    if changed {
++        let name = material_name(base, material_hash);
++        let soft = is_soft_material(material_hash, name.as_deref());
++        state.last_name = name;
++        state.last_soft = soft;
++        state.last_hash = material_hash;
++        state.known = true;
++    }
++    let soft = state.last_soft;
++    let class = if soft { SOFT } else { HARD };
++    let previous = SURFACE_CLASS.swap(class, Ordering::Relaxed);
++    let name = state.last_name.as_deref().unwrap_or("?");
++    if !state.logged || previous != class {
++        state.logged = true;
++        tracing::info!(
++            material = format_args!("{material_hash:#010x}"),
++            name,
++            soft,
++            "footsteps: ground surface"
++        );
++    } else if changed {
++        tracing::debug!(
++            material = format_args!("{material_hash:#010x}"),
++            name,
++            soft,
++            "footsteps: ground material changed"
++        );
++    }
++}
++
++/// Submits a synchronous line probe straight down from the player, ignoring
++/// the player's own ped, and returns its handle (0 if it could not be made).
++fn submit_ground_probe(base: usize, ped: usize, pos: [f32; 3]) -> i32 {
++    let start = ProbeVec([pos[0], pos[1], pos[2] + 0.5, 0.0]);
++    let end = ProbeVec([pos[0], pos[1], pos[2] - 3.0, 0.0]);
++    let mut ignore = EntityHandle([0; 2]);
++    // SAFETY: the validated title functions; `start`/`end` are 16-byte
++    // aligned packed Vector3s, `ignore` a 16-byte entity handle for the
++    // caller-provided live local player ped.
++    unsafe {
++        let probe: ShapeProbeFn = std::mem::transmute(base + SHAPE_PROBE);
++        let make_handle: MakeEntityHandleFn = std::mem::transmute(base + MAKE_ENTITY_HANDLE);
++        rain::with_native_lock(base, || {
++            make_handle(ped, &mut ignore, 2);
++            probe(&start, &end, -1, &ignore, 7)
++        })
++    }
++}
++
++/// Polls a shape test result with material: `(status, hit, material_hash)`.
++fn poll_ground_probe(base: usize, handle: i32) -> (u32, bool, u32) {
++    let mut hit: i32 = 0;
++    let mut end = ProbeVec([0.0; 4]);
++    let mut normal = ProbeVec([0.0; 4]);
++    let mut material_hash: u32 = 0;
++    let mut entity = EntityHandle([0; 2]);
++    // SAFETY: the validated title function; all out pointers are aligned and
++    // live through the call.
++    unsafe {
++        let result: ShapeResultMaterialFn = std::mem::transmute(base + SHAPE_RESULT_MATERIAL);
++        let status = rain::with_native_lock(base, || {
++            result(
++                handle,
++                &mut hit,
++                &mut end,
++                &mut normal,
++                &mut material_hash,
++                &mut entity,
++            )
++        });
++        (status, hit != 0, material_hash)
++    }
++}
++
++/// Polls the ground material under the local player while on foot in
++/// gameplay, caching the hard/soft class. Called from the title's weather
++/// thread (`dualsense::set_rain_haptics`, which runs every weather update).
++pub(super) fn poll_from_weather_thread() {
++    let base = super::base();
++    if base == 0 || !super::active() || !enabled() || !crate::vehicle::on_foot_gameplay() {
++        set_hard();
++        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
++        state.handle = 0;
++        state.next_probe_ms = 0;
++        return;
++    }
++    let now = env::now_ms();
++    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
++    if state.handle != 0 {
++        let (status, hit, material_hash) = poll_ground_probe(base, state.handle);
++        match status {
++            2 => {
++                state.handle = 0;
++                state.failed_logged = false;
++                apply_material(&mut state, base, if hit { material_hash } else { 0 });
++            }
++            0 => {
++                state.handle = 0;
++                apply_material(&mut state, base, 0);
++            }
++            _ => {
++                if now.saturating_sub(state.submitted_ms) > 1000 {
++                    state.handle = 0;
++                }
++            }
++        }
++    }
++    if state.handle == 0 && now >= state.next_probe_ms {
++        let Some((ped, pos)) = rain::local_player_pose(base) else {
++            apply_material(&mut state, base, 0);
++            return;
++        };
++        let handle = submit_ground_probe(base, ped, pos);
++        state.next_probe_ms = now.saturating_add(PROBE_INTERVAL_MS);
++        if handle == 0 {
++            if !state.failed_logged {
++                state.failed_logged = true;
++                tracing::warn!("footsteps: ground surface probe unavailable; using hard steps");
++            }
++            apply_material(&mut state, base, 0);
++        } else {
++            state.handle = handle;
++            state.submitted_ms = now;
++            let (status, hit, material_hash) = poll_ground_probe(base, handle);
++            match status {
++                2 => {
++                    state.handle = 0;
++                    state.failed_logged = false;
++                    apply_material(&mut state, base, if hit { material_hash } else { 0 });
++                }
++                0 => {
++                    state.handle = 0;
++                    apply_material(&mut state, base, 0);
++                }
++                _ => {}
++            }
++        }
++    }
++}
++
++/// Whether a step firing now should use the soft profile: the class is soft
++/// and the surface option is on (default on; live F10 switch).
++pub(super) fn step_soft_now() -> bool {
++    is_soft() && enabled()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn soft_materials_cover_natural_ground_and_hard_is_fallback() {
++        for (name, hash) in [
++            ("TERRAIN_MUD_SOFT", 0x5f53_fafd),
++            ("TERRAIN_MUD_HARD", 0x7fe2_6a77),
++            ("DEFORM_MUD_GRASS", 0xfab5_1874),
++            ("TERRAIN_GRASS_GOLF", 0x9421_80d9),
++            ("TERRAIN_GRASS_SHORT", 0x9afc_2efd),
++            ("TERRAIN_LEAVES", 0xcc01_935d),
++            ("TERRAIN_GRAVEL_SMALL", 0x1000_9370),
++            ("TERRAIN_GRAVEL_MEDIUM", 0xb1bc_8493),
++            ("PATH_DIRT_TRACK", 0x6c70_dca9),
++            ("TRACK_SAND_LOOSE", 0xff74_82a1),
++            ("TERRAIN_SNOW_COMPACT", 0xf728_8f7c),
++            ("PATH_GRAVEL", 0x2e20_c734),
++            ("LIQ_WATER", 0x520b_f466),
++        ] {
++            assert!(is_soft_material(hash, None), "{name} should be soft");
++        }
++        for (name, hash) in [
++            ("default/none", 0),
++            ("DEFAULT", 0xe4df_46d5),
++            ("ROAD_TARMAC", 0x03a8_480d),
++            ("ROAD_CONCRETE", 0xe99f_c5c3),
++            ("PATH_BRICK", 0xe70c_9c92),
++            ("TERRAIN_ICE", 0x5219_cdfc),
++            ("VEH_BODY_METAL", 0x88b1_a710),
++            ("WOOD_SOLID_GENERIC", 0xcb91_6649),
++        ] {
++            assert!(!is_soft_material(hash, None), "{name} should be hard");
++        }
++    }
++
++    #[test]
++    fn resolved_material_names_use_soft_ground_tokens() {
++        for name in [
++            "TERRAIN_LEAVES",
++            "TERRAIN_GRASS_SHORT",
++            "TERRAIN_GRASS_CUSTOM",
++            "TERRAIN_GRAVEL_SMALL",
++            "TERRAIN_GRAVEL_MEDIUM",
++            "TERRAIN_MUD_DEEP",
++            "TRACK_SAND_LOOSE",
++            "LIQ_WATER",
++            "OBJ_FABRIC_CLOTH",
++        ] {
++            assert!(is_soft_name(name), "{name} should be soft");
++        }
++        for name in [
++            "ROAD_TARMAC",
++            "ROAD_CONCRETE",
++            "PATH_BRICK",
++            "TERRAIN_ROCK_MOSS",
++            "TERRAIN_ICE",
++            "VEH_BODY_METAL",
++            "WOOD_SOLID_GENERIC",
++            "DEFAULT",
++        ] {
++            assert!(!is_soft_name(name), "{name} should be hard");
++        }
++        assert!(is_soft_material(0xdead_beef, Some("TERRAIN_GRASS_CUSTOM")));
++        assert!(!is_soft_material(0x9afc_2efd, Some("ROAD_TARMAC")));
++    }
++
++    #[test]
++    fn resolved_lowercase_material_names_from_the_title_table_are_classified() {
++        for name in [
++            "terrain_grass_short",
++            "terrain_grass_lush",
++            "terrain_grass_dead",
++            "terrain_mixed_dirt_grass",
++            "terrain_leaves",
++            "terrain_gravel_small",
++            "terrain_gravel_medium",
++            "terrain_mud_soft",
++            "deform_mud_grass",
++            "terrain_sand_loose",
++            "terrain_snow_compact",
++            "terrain_pine_needles",
++            "terrain_soil",
++            "path_dirt_track",
++            "road_gravel",
++            "track_mud_hard",
++            "liq_water",
++            "obj_fabric_cloth",
++        ] {
++            assert!(is_soft_name(name), "{name} should be soft");
++        }
++        for name in [
++            "default",
++            "road_tarmac",
++            "road_concrete",
++            "path_brick",
++            "terrain_rock_hard",
++            "terrain_rock_moss",
++            "terrain_ice",
++            "terrain_clay_hard",
++            "veh_body_metal",
++            "wood_solid_generic",
++        ] {
++            assert!(!is_soft_name(name), "{name} should be hard");
++        }
++    }
++
++    #[test]
++    fn joaat_lower_matches_known_material_hashes() {
++        for (name, hash) in [
++            ("TERRAIN_GRASS_GOLF", 0x9421_80d9),
++            ("TERRAIN_GRASS_SHORT", 0x9afc_2efd),
++            ("TERRAIN_LEAVES", 0xcc01_935d),
++            ("TERRAIN_GRAVEL_SMALL", 0x1000_9370),
++            ("TERRAIN_GRAVEL_MEDIUM", 0xb1bc_8493),
++            ("PATH_GRAVEL", 0x2e20_c734),
++            ("ROAD_TARMAC", 0x03a8_480d),
++            ("DEFAULT", 0xe4df_46d5),
++        ] {
++            assert_eq!(joaat_lower(name), hash, "{name}");
++            assert_eq!(
++                joaat_lower(&name.to_ascii_lowercase()),
++                hash,
++                "{name} lower"
++            );
++        }
++    }
++
++    #[test]
++    fn soft_hashes_are_unique() {
++        for (i, &(name, hash)) in SOFT_MATERIALS.iter().enumerate() {
++            assert_ne!(hash, 0, "{name}");
++            assert!(
++                SOFT_MATERIALS[..i].iter().all(|&(_, h)| h != hash),
++                "{name} repeats a material hash"
++            );
++        }
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/synth.rs b/crates/larp-hle/src/modules/gameinput/dualsense/synth.rs
+new file mode 100644
+index 0000000..9d3e664
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/synth.rs
+@@ -0,0 +1,738 @@
++//! Synth helpers for the DualSense effects ported from PR #3695 onto the
++//! factory DualSense path: animation-gait
++//! footsteps, the hybrid crash effect and the SFX-Mix fallback detector.
++//!
++//! Menu selections take priority over the installation defaults.
++
++use std::sync::LazyLock;
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
++
++use super::env;
++use super::live;
++
++/// `LARP_DS_STEP_PULSE`: synthetic step pulse walking/jogging amplitude.
++fn step_pulse_amp() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_STEP_PULSE") {
++        return v.clamp(0.0, 0.5);
++    }
++    static AMP: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_STEP_PULSE").ok().as_deref())
++            .filter(|v| *v > 0.0)
++            .map_or(0.0, |v| v.clamp(0.0, 0.5))
++    });
++    *AMP
++}
++
++/// `LARP_DS_SPRINT_PULSE`: synthetic step pulse amplitude while sprinting.
++fn sprint_pulse_amp() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_SPRINT_PULSE") {
++        return v.clamp(0.0, 0.5);
++    }
++    static AMP: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_SPRINT_PULSE").ok().as_deref())
++            .filter(|v| *v > 0.0)
++            .map_or(0.0, |v| v.clamp(0.0, 0.5))
++    });
++    *AMP
++}
++
++/// `LARP_DS_SPRINT_THRESH`: left-stick magnitude at/above which the sprint
++/// step pulse amplitude is used (default 0.75).
++fn sprint_thresh() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_SPRINT_THRESH") {
++        return v.clamp(0.1, 1.0);
++    }
++    static THRESH: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_SPRINT_THRESH").ok().as_deref())
++            .filter(|v| *v > 0.0)
++            .map_or(0.75, |v| v.clamp(0.1, 1.0))
++    });
++    *THRESH
++}
++
++/// `LARP_DS_STEP_SETTLE_MS`: delay after stopping before the final settle
++/// thump (default 150 ms).
++fn step_settle_ms() -> u64 {
++    if let Some(v) = live::u64("LARP_DS_STEP_SETTLE_MS") {
++        return v.min(1000);
++    }
++    static VALUE: LazyLock<u64> = LazyLock::new(|| {
++        std::env::var("LARP_DS_STEP_SETTLE_MS")
++            .ok()
++            .and_then(|s| env::parse_u64(&s))
++            .map_or(150, |v| v.min(1000))
++    });
++    *VALUE
++}
++
++/// `LARP_DS_STEP_SETTLE_GAIN`: amplitude of the settle thump relative to the
++/// walking step pulse (default 0.65).
++fn step_settle_gain() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_STEP_SETTLE_GAIN") {
++        return v.clamp(0.0, 2.0);
++    }
++    static VALUE: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_STEP_SETTLE_GAIN").ok().as_deref())
++            .filter(|v| *v >= 0.0)
++            .map_or(0.65, |v| v.clamp(0.0, 2.0))
++    });
++    *VALUE
++}
++
++/// Step cadence (Hz) from the left-stick magnitude: 1.4 Hz slow walk to
++/// 2.6 Hz full stick. Shared by the fallback cadence and the SFX onset gate.
++pub(super) fn step_rate_hz(mag: f32, thresh: f32) -> f32 {
++    let speed = ((mag - thresh) / (1.0 - thresh).max(1e-3)).clamp(0.0, 1.0);
++    1.4 + 1.2 * speed
++}
++
++fn step_pulse_freq() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_STEP_FREQ") {
++        return v.clamp(5.0, 120.0);
++    }
++    static FREQ: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_STEP_FREQ").ok().as_deref())
++            .filter(|v| *v > 0.0)
++            .map_or(50.0, |v| v.clamp(5.0, 120.0))
++    });
++    *FREQ
++}
++
++fn step_thresh() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_STEP_THRESH") {
++        return v.clamp(0.05, 1.0);
++    }
++    static THRESH: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_STEP_THRESH").ok().as_deref())
++            .filter(|v| *v > 0.0)
++            .map_or(0.2, |v| v.clamp(0.05, 1.0))
++    });
++    *THRESH
++}
++
++/// Shape of the decaying synthetic footstep thump for one ground class.
++/// Hard ground keeps the original 4 ms attack / 28 ms decay at full level;
++/// soft ground (grass, mud, loose terrain) is quieter, slightly lower and
++/// has a gentler attack and shorter decay.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(super) struct StepProfile {
++    pub(super) freq_scale: f32,
++    pub(super) amp_scale: f32,
++    pub(super) attack: f32,
++    pub(super) decay: f32,
++}
++
++pub(super) const STEP_HARD: StepProfile = StepProfile {
++    freq_scale: 1.0,
++    amp_scale: 1.0,
++    attack: 0.004,
++    decay: 0.028,
++};
++
++pub(super) const STEP_SOFT: StepProfile = StepProfile {
++    freq_scale: 0.85,
++    amp_scale: 0.55,
++    attack: 0.008,
++    decay: 0.023,
++};
++
++/// One sample of the decaying footstep thump at `t` seconds into the step:
++/// `freq` Hz sine, scaled by `amp` and the profile for `soft` (false = hard
++/// ground default/fallback).
++pub(super) fn step_sample(t: f32, freq: f32, amp: f32, soft: bool) -> f32 {
++    let profile = if soft { STEP_SOFT } else { STEP_HARD };
++    let env = (t / profile.attack).min(1.0) * (-t / profile.decay).exp();
++    (t * std::f32::consts::TAU * (freq * profile.freq_scale).max(5.0)).sin()
++        * env
++        * amp
++        * profile.amp_scale
++}
++
++// Exact-sync onset detector (`LARP_DS_STEP_SYNC=1`): while walking/running on
++// foot, a PadHaptics block peak above STEP_ONSET_FLOOR and STEP_ONSET_RATIO
++// times the slow noise level marks an onset (the title's own footstep event);
++// the sequence counter wakes the player to fire the synthetic step thump on
++// that onset instead of the free-running cadence.
++static STEP_SEQ: AtomicU64 = AtomicU64::new(0);
++static STEP_NOISE: AtomicU32 = AtomicU32::new(0);
++static STEP_LAST_BLOCK_MS: AtomicU64 = AtomicU64::new(0);
++static STEP_LAST_ONSET_MS: AtomicU64 = AtomicU64::new(0);
++const STEP_ONSET_FLOOR: f32 = 0.0015;
++const STEP_ONSET_RATIO: f32 = 1.5;
++const STEP_ONSET_GAP_MS: u64 = 280;
++
++fn step_sync_enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_STEP_SYNC") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| env::flag("LARP_DS_STEP_SYNC"));
++    *ENABLED
++}
++
++pub(super) fn step_sync_seq() -> u64 {
++    STEP_SEQ.load(Ordering::Relaxed)
++}
++
++/// Whether `peak` is a step onset against the slow `noise` level.
++pub(super) fn onset_trigger(peak: f32, noise: f32) -> bool {
++    peak.is_finite() && peak > STEP_ONSET_FLOOR && peak > noise * STEP_ONSET_RATIO
++}
++
++/// Called on the mixer thread for each `PadHaptics` block: logs quiet peaks
++/// (`LARP_DS_HAPTICS_PEAK_LOG`) and, with `LARP_DS_STEP_SYNC=1`, detects
++/// footstep onsets while walking on foot.
++pub(super) fn note_haptics_block(peak: f32) {
++    if peak_log_enabled() {
++        static LAST_MS: AtomicU64 = AtomicU64::new(0);
++        const PEAK_LOG_FLOOR: f32 = 0.004;
++        const PEAK_LOG_COOLDOWN_MS: u64 = 50;
++        let now = env::now_ms();
++        if peak > PEAK_LOG_FLOOR
++            && now.saturating_sub(LAST_MS.load(Ordering::Relaxed)) >= PEAK_LOG_COOLDOWN_MS
++        {
++            LAST_MS.store(now, Ordering::Relaxed);
++            tracing::info!(peak, seat = ?crate::vehicle::seat(), "haptics peak");
++        }
++    }
++    if step_sync_enabled()
++        && step_pulse_amp() > 0.0
++        && crate::vehicle::on_foot_gameplay()
++        && super::super::walk_magnitude() >= step_thresh()
++    {
++        let now = env::now_ms();
++        let last = STEP_LAST_BLOCK_MS.swap(now, Ordering::Relaxed);
++        if last != 0 && now > last {
++            let dt = (now - last).min(100) as f32;
++            let raw_noise = env::load_f32(&STEP_NOISE);
++            let noise = if raw_noise.is_finite() && raw_noise > 0.0 {
++                raw_noise
++            } else {
++                0.0
++            };
++            if onset_trigger(peak, noise)
++                && now.saturating_sub(STEP_LAST_ONSET_MS.load(Ordering::Relaxed))
++                    >= STEP_ONSET_GAP_MS
++            {
++                STEP_LAST_ONSET_MS.store(now, Ordering::Relaxed);
++                STEP_SEQ.fetch_add(1, Ordering::Relaxed);
++                if peak_log_enabled() {
++                    tracing::info!(peak, noise, "step sync onset");
++                }
++            }
++            let alpha = (dt / 1500.0).min(1.0);
++            let next = if noise <= 0.0 {
++                peak
++            } else {
++                noise + (peak - noise) * alpha
++            };
++            env::store_f32(&STEP_NOISE, next);
++        }
++    }
++}
++
++/// `LARP_DS_SFX_STEP=1`: detect footstep onsets in the SFX Mix group (16ch
++/// gameplay SFX) while on foot and moving. Default 0 = off.
++pub(super) fn sfx_step_enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_SFX_STEP") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| env::flag("LARP_DS_SFX_STEP"));
++    *ENABLED
++}
++
++/// `LARP_DS_GAIT_STEP=1`: drive on-foot footsteps from the animation gait
++/// channels instead of the audio SFX-Mix detector/oscillator.
++pub(super) fn gait_step_enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_GAIT_STEP") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| env::flag("LARP_DS_GAIT_STEP"));
++    *ENABLED
++}
++
++/// `LARP_DS_STEP_STEREO=1`: pan synthetic footsteps to the foot's side
++/// (left leg on the left coil, right leg on the right). Default off = both.
++pub(super) fn step_stereo_enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_STEP_STEREO") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| env::flag("LARP_DS_STEP_STEREO"));
++    *ENABLED
++}
++
++/// `LARP_DS_STEP_SWAP_LR=1`: swap the leg/coil sides while stereo steps are on.
++pub(super) fn step_swap_lr() -> bool {
++    if let Some(v) = live::flag("LARP_DS_STEP_SWAP_LR") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| env::flag("LARP_DS_STEP_SWAP_LR"));
++    *ENABLED
++}
++
++/// Map a gait channel (0 = `+0x0c4`, 1 = `+0x0d4`) to a coil side:
++/// `-1` both, `0` left, `1` right.
++pub(super) fn gait_step_side(channel: usize, stereo: bool, swap: bool) -> i8 {
++    if !stereo {
++        return -1;
++    }
++    let side = (channel & 1) as i8;
++    if swap { side ^ 1 } else { side }
++}
++
++/// Next alternating side for the audio-SFX fallback (no leg channel there):
++/// `-1` both when stereo is off, else left/right alternating.
++pub(super) fn next_fallback_side(fallback: &mut i8, stereo: bool) -> i8 {
++    if !stereo {
++        return -1;
++    }
++    let side = *fallback;
++    *fallback = side ^ 1;
++    side
++}
++
++/// `LARP_DS_SFX_DIAG=1`: log every SFX Mix block for calibration.
++pub(super) fn sfx_diag_enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_SFX_DIAG") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| env::flag("LARP_DS_SFX_DIAG"));
++    *ENABLED
++}
++
++fn sfx_floor() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_SFX_FLOOR") {
++        return v.clamp(0.00001, 1.0);
++    }
++    static VALUE: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_SFX_FLOOR").ok().as_deref())
++            .filter(|v| *v > 0.0)
++            .map_or(0.0015, |v| v.clamp(0.00001, 1.0))
++    });
++    *VALUE
++}
++
++fn sfx_ratio() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_SFX_RATIO") {
++        return v.clamp(1.05, 10.0);
++    }
++    static VALUE: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_SFX_RATIO").ok().as_deref())
++            .filter(|v| *v > 1.0)
++            .map_or(1.6, |v| v.clamp(1.05, 10.0))
++    });
++    *VALUE
++}
++
++static SFX_NOISE: AtomicU32 = AtomicU32::new(0);
++static SFX_LAST_BLOCK_MS: AtomicU64 = AtomicU64::new(0);
++static SFX_LAST_ONSET_MS: AtomicU64 = AtomicU64::new(0);
++
++/// Milliseconds of the last detected SFX-Mix footstep onset, 0 if none yet.
++pub(super) fn sfx_last_onset_ms() -> u64 {
++    SFX_LAST_ONSET_MS.load(Ordering::Relaxed)
++}
++
++/// Whether `feature` (SFX Mix RMS) is a footstep-like onset over the slow
++/// `noise` level.
++pub(super) fn sfx_trigger(feature: f32, noise: f32) -> bool {
++    feature.is_finite() && feature > sfx_floor() && feature > noise * sfx_ratio()
++}
++
++/// Reports one SFX Mix analysis block from the mixer thread: optionally logs
++/// it and, while on foot + moving, runs the cadence-gated footstep onset
++/// detector that bumps `STEP_SEQ`.
++pub(super) fn note_sfx_block(rms: f32, hf: f32, peak: f32) {
++    let now = env::now_ms();
++    let on_foot = crate::vehicle::on_foot_gameplay();
++    let moving = on_foot && super::super::walk_magnitude() >= step_thresh();
++    if sfx_diag_enabled() {
++        tracing::info!(ms = now, rms, hf, peak, on_foot, moving, "sfx block");
++    }
++    if sfx_step_enabled() && moving && (step_pulse_amp() > 0.0 || sprint_pulse_amp() > 0.0) {
++        let last = SFX_LAST_BLOCK_MS.swap(now, Ordering::Relaxed);
++        if last != 0 && now > last {
++            let dt = (now - last).min(100) as f32;
++            let raw_noise = env::load_f32(&SFX_NOISE);
++            let noise = if raw_noise.is_finite() && raw_noise > 0.0 {
++                raw_noise
++            } else {
++                0.0
++            };
++            let mag = super::super::walk_magnitude();
++            let expected_ms = 1000.0 / step_rate_hz(mag, step_thresh());
++            let min_gap = (expected_ms * 0.75).clamp(240.0, 560.0) as u64;
++            let last_onset = SFX_LAST_ONSET_MS.load(Ordering::Relaxed);
++            let gap_ok = last_onset == 0 || now.saturating_sub(last_onset) >= min_gap;
++            if sfx_trigger(rms, noise) && gap_ok {
++                SFX_LAST_ONSET_MS.store(now, Ordering::Relaxed);
++                STEP_SEQ.fetch_add(1, Ordering::Relaxed);
++                if sfx_diag_enabled() {
++                    tracing::info!(rms, hf, noise, mag, expected_ms, "sfx step onset");
++                }
++            } else if sfx_diag_enabled() && sfx_trigger(rms, noise) {
++                tracing::info!(
++                    rms,
++                    hf,
++                    noise,
++                    mag,
++                    expected_ms,
++                    "sfx step onset rejected by cadence gate"
++                );
++            }
++            let alpha = (dt / 1500.0).min(1.0);
++            let next = if noise <= 0.0 {
++                rms
++            } else {
++                noise + (rms - noise) * alpha
++            };
++            env::store_f32(&SFX_NOISE, next);
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Crash effect
++// ---------------------------------------------------------------------------
++
++/// `LARP_DS_CRASH_FLOOR`: raw motor level (fraction of full scale) that
++/// counts as a crash spike; `off`/`none`/`false`/`0`/unset disables (default
++/// 0 = off). Recommended 0.72.
++fn crash_floor() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_CRASH_FLOOR") {
++        return if v > 0.0 { v.clamp(0.1, 1.0) } else { 0.0 };
++    }
++    static VALUE: LazyLock<f32> =
++        LazyLock::new(|| parse_crash_floor(std::env::var("LARP_DS_CRASH_FLOOR").ok().as_deref()));
++    *VALUE
++}
++
++pub(super) fn parse_crash_floor(raw: Option<&str>) -> f32 {
++    let Some(raw) = raw else { return 0.0 };
++    if env::off(raw) {
++        return 0.0;
++    }
++    match raw.trim().parse::<f32>() {
++        Ok(v) if v.is_finite() && v > 0.0 => v.clamp(0.1, 1.0),
++        _ => 0.0,
++    }
++}
++
++/// `LARP_DS_CRASH_CLASSIC=0`: disable the classic-motor half of the crash
++/// rumble (default on: both motors at decaying crash strength).
++fn crash_classic_enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_CRASH_CLASSIC") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> =
++        LazyLock::new(|| match std::env::var("LARP_DS_CRASH_CLASSIC") {
++            Ok(raw) => !env::off(&raw),
++            Err(_) => true,
++        });
++    *ENABLED
++}
++
++/// `LARP_DS_CRASH_COIL_AMP`: pre-gain amplitude factor of the deep crash sine
++/// on the voice coils (default 0.22).
++fn crash_coil_amp() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_CRASH_COIL_AMP") {
++        return v.clamp(0.0, 1.0);
++    }
++    static VALUE: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_CRASH_COIL_AMP").ok().as_deref())
++            .filter(|v| *v > 0.0)
++            .map_or(0.22, |v| v.clamp(0.0, 1.0))
++    });
++    *VALUE
++}
++
++/// `LARP_DS_CRASH_CLASSIC_GAIN`: multiplier 0..=2 on the classic-motor half
++/// of the crash hybrid (default 1.0).
++fn crash_classic_gain() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_CRASH_CLASSIC_GAIN") {
++        return v.clamp(0.0, 2.0);
++    }
++    static VALUE: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_CRASH_CLASSIC_GAIN").ok().as_deref())
++            .unwrap_or(1.0)
++            .clamp(0.0, 2.0)
++    });
++    *VALUE
++}
++
++const CRASH_WINDOW_MS: u64 = 160;
++const CRASH_MAX_MS: u64 = 350;
++const CRASH_ATTACK: f32 = 0.003;
++const CRASH_COIL_DECAY: f32 = 0.09;
++const CRASH_CLASSIC_DECAY: f32 = 0.12;
++const CRASH_SWEEP_TAU: f32 = 0.05;
++
++/// `LARP_DS_CRASH_FREQ_START` / `LARP_DS_CRASH_FREQ_END`: the voice-coil
++/// crash sweep's start and end frequency in Hz (defaults 80 -> 36 Hz; clamped
++/// 5..=200).
++fn crash_freq_start() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_CRASH_FREQ_START") {
++        if v > 0.0 {
++            return v.clamp(5.0, 200.0);
++        }
++    }
++    static VALUE: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_CRASH_FREQ_START").ok().as_deref())
++            .filter(|v| *v > 0.0)
++            .map_or(80.0, |v| v.clamp(5.0, 200.0))
++    });
++    *VALUE
++}
++
++fn crash_freq_end() -> f32 {
++    if let Some(v) = live::f32("LARP_DS_CRASH_FREQ_END") {
++        if v > 0.0 {
++            return v.clamp(5.0, 200.0);
++        }
++    }
++    static VALUE: LazyLock<f32> = LazyLock::new(|| {
++        env::parse_f32(std::env::var("LARP_DS_CRASH_FREQ_END").ok().as_deref())
++            .filter(|v| *v > 0.0)
++            .map_or(36.0, |v| v.clamp(5.0, 200.0))
++    });
++    *VALUE
++}
++
++static CRASH_START_MS: AtomicU64 = AtomicU64::new(0);
++static CRASH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
++static CRASH_AMP_BITS: AtomicU32 = AtomicU32::new(0);
++
++/// Called from the title's SetRumble with its raw low/high motor levels:
++pub(super) fn note_rumble_levels(low: f32, high: f32) {
++    let floor = crash_floor();
++    if floor <= 0.0 {
++        return;
++    }
++    let level = low.max(high).clamp(0.0, 1.0);
++    if !level.is_finite() || level < floor {
++        return;
++    }
++    let now = env::now_ms();
++    let old_until = CRASH_UNTIL_MS.load(Ordering::Relaxed);
++    if now >= old_until {
++        CRASH_START_MS.store(now, Ordering::Relaxed);
++        CRASH_AMP_BITS.store(level.to_bits(), Ordering::Relaxed);
++        CRASH_UNTIL_MS.store(now + CRASH_WINDOW_MS, Ordering::Relaxed);
++        tracing::info!(
++            level_pct = level * 100.0,
++            seat = ?crate::vehicle::seat(),
++            classic = crash_classic_enabled(),
++            "crash rumble: deep coil blast + classic motors"
++        );
++    } else {
++        let start = CRASH_START_MS.load(Ordering::Relaxed);
++        let until = old_until.max((now + CRASH_WINDOW_MS).min(start.saturating_add(CRASH_MAX_MS)));
++        CRASH_UNTIL_MS.store(until, Ordering::Relaxed);
++        let prev = env::load_f32(&CRASH_AMP_BITS);
++        if level > prev {
++            env::store_f32(&CRASH_AMP_BITS, level);
++        }
++    }
++}
++
++/// `(seconds_since_start, raw peak level)` while a crash rumble is armed.
++pub(super) fn crash_state(now_ms: u64) -> Option<(f32, f32)> {
++    if now_ms >= CRASH_UNTIL_MS.load(Ordering::Relaxed) {
++        return None;
++    }
++    let start = CRASH_START_MS.load(Ordering::Relaxed);
++    let t = now_ms.saturating_sub(start) as f32 / 1000.0;
++    let amp = env::load_f32(&CRASH_AMP_BITS);
++    (amp.is_finite() && amp > 0.0).then_some((t, amp))
++}
++
++/// Crash state on the shared millisecond clock, for the trigger vibration
++/// half of the crash effect.
++pub(super) fn crash_state_now() -> Option<(f32, f32)> {
++    crash_state(env::now_ms())
++}
++
++/// Classic-motor half of an active crash: both motors at the crash strength
++/// with a short attack and decay; `None` when inactive or disabled.
++pub(super) fn crash_classic_speed() -> Option<u16> {
++    if !crash_classic_enabled() {
++        return None;
++    }
++    let (t, amp) = crash_state(env::now_ms())?;
++    let env = (t / CRASH_ATTACK).min(1.0) * (-t / CRASH_CLASSIC_DECAY).exp();
++    let v = (amp * env * crash_classic_gain()).clamp(0.0, 1.0);
++    Some((v * f32::from(u16::MAX)).round() as u16)
++}
++
++/// One sample of the voice-coil deep crash blast at `t` seconds into the
++/// crash: 3 ms attack, exponential decay, a sine sweeping from the start to
++/// the end frequency, amplified by `gain`.
++pub(super) fn crash_coil_sample(t: f32, amp: f32, gain: f32) -> f32 {
++    let env = (t / CRASH_ATTACK).min(1.0) * (-t / CRASH_COIL_DECAY).exp();
++    let f_start = crash_freq_start();
++    let f_end = crash_freq_end();
++    let phase = std::f32::consts::TAU
++        * (f_end * t + (f_start - f_end) * CRASH_SWEEP_TAU * (1.0 - (-t / CRASH_SWEEP_TAU).exp()));
++    (phase.sin() * env * amp * crash_coil_amp() * gain).clamp(-1.0, 1.0)
++}
++
++/// `LARP_DS_HAPTICS_PEAK_LOG=1`: log quiet-level PadHaptics peaks.
++fn peak_log_enabled() -> bool {
++    if let Some(v) = live::flag("LARP_DS_HAPTICS_PEAK_LOG") {
++        return v;
++    }
++    static ENABLED: LazyLock<bool> = LazyLock::new(|| env::flag("LARP_DS_HAPTICS_PEAK_LOG"));
++    *ENABLED
++}
++
++/// One sample of the synthetic signals configured (used by the player loop).
++pub(super) struct SynthEnv {
++    pub(super) step_amp: f32,
++    pub(super) sprint_amp: f32,
++    pub(super) sprint_thresh: f32,
++    pub(super) step_freq: f32,
++    pub(super) step_thresh: f32,
++    pub(super) settle_ms: u64,
++    pub(super) settle_gain: f32,
++    pub(super) gait_enabled: bool,
++    pub(super) step_stereo: bool,
++    pub(super) step_swap_lr: bool,
++}
++
++impl SynthEnv {
++    pub(super) fn load() -> Self {
++        Self {
++            step_amp: step_pulse_amp(),
++            sprint_amp: sprint_pulse_amp(),
++            sprint_thresh: sprint_thresh(),
++            step_freq: step_pulse_freq(),
++            step_thresh: step_thresh(),
++            settle_ms: step_settle_ms(),
++            settle_gain: step_settle_gain(),
++            gait_enabled: gait_step_enabled(),
++            step_stereo: step_stereo_enabled(),
++            step_swap_lr: step_swap_lr(),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn onset_trigger_needs_a_rise_over_the_floor_and_noise() {
++        assert!(!onset_trigger(0.0, 0.0));
++        assert!(!onset_trigger(0.001, 0.0005));
++        assert!(!onset_trigger(0.005, 0.005));
++        assert!(onset_trigger(0.01, 0.004));
++        assert!(onset_trigger(0.003, 0.001));
++    }
++
++    #[test]
++    fn sfx_trigger_needs_floor_and_rise_over_noise() {
++        assert!(!sfx_trigger(0.0, 0.0));
++        assert!(!sfx_trigger(0.0005, 0.0));
++        assert!(!sfx_trigger(0.01, 0.01));
++        assert!(sfx_trigger(0.02, 0.01));
++    }
++
++    #[test]
++    fn crash_floor_defaults_off_and_accepts_zero_as_off() {
++        assert_eq!(parse_crash_floor(None), 0.0);
++        assert_eq!(parse_crash_floor(Some("")), 0.0);
++        assert_eq!(parse_crash_floor(Some("0")), 0.0);
++        assert_eq!(parse_crash_floor(Some("off")), 0.0);
++        assert_eq!(parse_crash_floor(Some("false")), 0.0);
++        assert_eq!(parse_crash_floor(Some("garbage")), 0.0);
++        assert_eq!(parse_crash_floor(Some("0.72")), 0.72);
++        assert_eq!(parse_crash_floor(Some("0.01")), 0.1);
++        assert_eq!(parse_crash_floor(Some("2")), 1.0);
++    }
++
++    #[test]
++    fn crash_coil_sweep_attacks_decays_and_is_bounded() {
++        let early = crash_coil_sample(0.01, 1.0, 10.0).abs();
++        let late = crash_coil_sample(0.6, 1.0, 10.0).abs();
++        assert!(early > 0.5, "{early}");
++        assert!(late < 0.05, "{late}");
++        for i in 0..4800 {
++            let s = crash_coil_sample(i as f32 / 48000.0, 1.0, 10.0);
++            assert!(s.abs() <= 1.0 && s.is_finite());
++        }
++    }
++
++    #[test]
++    fn gait_step_side_pans_or_stays_centered() {
++        assert_eq!(gait_step_side(0, false, false), -1);
++        assert_eq!(gait_step_side(1, false, true), -1);
++        assert_eq!(gait_step_side(0, true, false), 0);
++        assert_eq!(gait_step_side(1, true, false), 1);
++        assert_eq!(gait_step_side(0, true, true), 1);
++        assert_eq!(gait_step_side(1, true, true), 0);
++        let mut fallback = 0;
++        assert_eq!(next_fallback_side(&mut fallback, false), -1);
++        assert_eq!(fallback, 0);
++        assert_eq!(next_fallback_side(&mut fallback, true), 0);
++        assert_eq!(next_fallback_side(&mut fallback, true), 1);
++        assert_eq!(next_fallback_side(&mut fallback, true), 0);
++    }
++
++    #[test]
++    fn step_pulse_is_a_decaying_low_frequency_thump() {
++        assert_eq!(step_sample(0.0, 50.0, 0.1, false), 0.0);
++        let peak = (0..100)
++            .map(|i| step_sample(i as f32 * 0.001, 50.0, 0.1, false).abs())
++            .fold(0.0f32, f32::max);
++        assert!(peak > 0.03 && peak <= 0.1, "{peak}");
++        let window_peak = |lo: f32, hi: f32| {
++            let mut m = 0.0f32;
++            let mut t = lo;
++            while t < hi {
++                m = m.max(step_sample(t, 50.0, 0.1, false).abs());
++                t += 0.0002;
++            }
++            m
++        };
++        assert!(window_peak(0.004, 0.014) > window_peak(0.055, 0.065));
++    }
++
++    #[test]
++    fn soft_step_is_quieter_duller_and_gentler_than_hard() {
++        assert_eq!(STEP_HARD.amp_scale, 1.0);
++        assert_eq!(STEP_HARD.freq_scale, 1.0);
++        assert!(STEP_SOFT.amp_scale < 0.7);
++        assert!(STEP_SOFT.freq_scale < 1.0);
++        assert!(STEP_SOFT.attack > STEP_HARD.attack);
++        assert!(STEP_SOFT.decay < STEP_HARD.decay);
++        let sample_peak = |soft: bool| {
++            let mut m = 0.0f32;
++            let mut t = 0.0f32;
++            while t < 0.1 {
++                m = m.max(step_sample(t, 50.0, 0.1, soft).abs());
++                t += 0.0001;
++            }
++            m
++        };
++        let hard = sample_peak(false);
++        let soft = sample_peak(true);
++        assert!(
++            soft > hard * 0.35 && soft < hard * 0.7,
++            "soft {soft} vs hard {hard}"
++        );
++        let energy = |soft: bool| {
++            let mut sum = 0.0f64;
++            let mut t = 0.0f32;
++            while t < 0.1 {
++                let s = f64::from(step_sample(t, 50.0, 0.1, soft));
++                sum += s * s;
++                t += 0.0001;
++            }
++            sum
++        };
++        assert!(energy(true) < energy(false) * 0.5);
++    }
++}
++
++pub(super) fn reset_impact() {
++    CRASH_UNTIL_MS.store(0, Ordering::Relaxed);
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/weapon.rs b/crates/larp-hle/src/modules/gameinput/dualsense/weapon.rs
+new file mode 100644
+index 0000000..4203961
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/weapon.rs
+@@ -0,0 +1,88 @@
++use super::super::ps5_trigger::Trigger;
++/// Brake at full travel: the brake once pressed to its end, a gentle buzz
++/// in its last zones, as a brake at its limit.
++pub(super) const BRAKE_END: Trigger = Trigger::MultiVibration {
++    frequency: 30,
++    amplitudes: [0, 0, 0, 0, 0, 0, 0, 1, 2, 2],
++};
++/// A weapon group's own triggers in the enhanced profile, after how
++/// such a weapon's real trigger feels.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) struct WeaponProfile {
++    /// R2 while the weapon is drawn: the pull and where it breaks.
++    pub r2: Trigger,
++    /// R2 while it fires (the title's firing vibration): the amplitude, and
++    /// the frequency (`None`: the title's own).
++    pub fire: Option<(u8, Option<u8>)>,
++}
++
++/// The title's weapon groups (`joaat("GROUP_<NAME>")`, what its
++/// `GET_WEAPONTYPE_GROUP` returns; see `larp_loader::weapon_key`).
++pub(super) mod group {
++    pub const PISTOL: u32 = 0x18d5_fa97;
++    pub const REVOLVER: u32 = 0xbe5b_8969;
++    pub const SMG: u32 = 0xc6e9_a5c5;
++    pub const RIFLE: u32 = 0x39d5_c192;
++    pub const REPEATER: u32 = 0xdc8f_b3e9;
++    pub const MG: u32 = 0x451b_04bc;
++    pub const SHOTGUN: u32 = 0x3343_1399;
++    pub const SNIPER: u32 = 0xb7bb_d827;
++    pub const HEAVY: u32 = 0xa27a_4f9f;
++    pub const LAUNCHER: u32 = 0x9928_27f7;
++    pub const THROWN: u32 = 0x5c4c_5883;
++    pub const MELEE: u32 = 0xd493_21d4;
++}
++
++/// Each weapon group's profile. A group not listed (melee and thrown, which
++/// the title gives no trigger effect, or one not known) keeps the title's.
++pub(super) fn weapon_profile(group: u32) -> Option<WeaponProfile> {
++    let pull = |start: u8, end: u8, strength: u8| Trigger::Weapon {
++        start,
++        end,
++        strength,
++    };
++    let (r2, fire) = match group {
++        // Pistols: short take-up, a firm wall halfway, a crisp break.
++        group::PISTOL => (pull(3, 5, 5), None),
++        // Revolvers: a long, heavy double-action pull that breaks at the end.
++        group::REVOLVER => (pull(2, 8, 7), None),
++        // Sniper rifles: a light, short, clean break.
++        group::SNIPER => (pull(4, 5, 3), None),
++        // Repeaters (lever and bolt rifles): a medium, clean break.
++        group::REPEATER => (pull(3, 5, 4), None),
++        // Assault rifles: a longer, firmer pull; about 600 rounds a minute.
++        group::RIFLE => (pull(3, 7, 5), Some((6, Some(10)))),
++        // SMGs: a light pull; a faster, lighter burst.
++        group::SMG => (pull(3, 5, 3), Some((4, Some(14)))),
++        // Shotguns: a heavy pull; each shot a full kick at the title's pace.
++        group::SHOTGUN => (pull(3, 6, 6), Some((8, None))),
++        // Machine guns, and the heavy group (the title's light machine guns):
++        // a hard pull, a slow and strong burst.
++        group::MG | group::HEAVY => (pull(3, 6, 7), Some((8, Some(9)))),
++        // Launchers: a long, very heavy pull.
++        group::LAUNCHER => (pull(2, 8, 8), None),
++        // Melee attacks with a button; thrown weapons get [`idle_r2`].
++        group::MELEE | group::THROWN => return None,
++        _ => return None,
++    };
++    Some(WeaponProfile { r2, fire })
++}
++
++/// The grenades among the thrown weapons, by weapon hash (Kerosene's list):
++/// a pin to pull. Sticky bombs and molotovs have none.
++pub(super) const GRENADES: [u32; 2] = [
++    0xc24e_18bf, // Frag Grenade
++    0x82ac_e2d4, // Flash Grenade
++];
++
++/// R2 for a weapon in hand (its `group` and `hash`) that the title gives no
++/// R2 effect at all.
++pub(super) fn idle_r2(group: u32, hash: u32) -> Option<Trigger> {
++    // A grenade (R2 throws it): free, then a small click at the very end, as
++    // a pin pulled.
++    (group == group::THROWN && GRENADES.contains(&hash)).then_some(Trigger::Weapon {
++        start: 7,
++        end: 8,
++        strength: 3,
++    })
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics.rs b/crates/larp-hle/src/modules/gameinput/haptics.rs
+index 1e73e6c..3d4ca51 100644
+--- a/crates/larp-hle/src/modules/gameinput/haptics.rs
++++ b/crates/larp-hle/src/modules/gameinput/haptics.rs
+@@ -553,6 +553,12 @@ pub(super) fn dualsense_open(any: bool) {
+     follow_pad(|| LOST.store(!any, Ordering::Release));
+ }
+ 
++/// Read the open-pad snapshot maintained by the existing device listener.
++/// Enumerating HID paths here would block the input and audio threads.
++pub(super) fn has_dualsense() -> bool {
++    !LOST.load(Ordering::Acquire)
++}
++
+ /// Whether the haptics go to the pad: the PS5's behaviour that goes with
+ /// them (`engine_haptics`, `ps5_rumble`) is on only then. Not while another
+ /// pad is the one in use: that one gets the title's own rumble.
+@@ -769,6 +775,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
+         let base = IMAGE.load(Ordering::Relaxed);
+         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
+         unsafe {
++            super::dualsense::native_mix::note_sfx(base, group);
+             if pad_haptics_group(base) == Some(group) {
+                 take(group, feedback);
+             }
+@@ -954,6 +961,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
+ /// Drop mixed audio without tearing down the controller or overriding the
+ /// user's choice of haptics backend.
+ pub(super) fn clear_pending() {
++    super::dualsense::reset();
+     if let Some(ring) = lock().as_mut() {
+         ring.clear();
+     }
+@@ -1151,6 +1159,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize, exact: bool) {
+ /// As [`apply_asked`]'s.
+ #[cfg(windows)]
+ unsafe fn install_parts(base: usize, size: usize) {
++    super::dualsense::install(base);
+     // SAFETY: as this function's contract.
+     let parts = unsafe { [("gain", patch_gain(base, size)), ("engine settings", super::engine_haptics::install(base, size))] };
+     for (what, result) in parts {
+@@ -1607,11 +1616,12 @@ mod player {
+                 } else {
+                     0
+                 };
++                let extra = super::super::dualsense::pending();
+                 let n = match speaker::together(haptic_frames, speaker_frames).min(room) {
+                     // Nothing came: silence through the filter, keeping the
+                     // endpoint from running dry and playing out the tail. The
+                     // motors play into it.
+-                    0 if (haptics.playing || voice.playing || band.rumbling()) && padding < LOW => {
++                    0 if (extra || haptics.playing || voice.playing || band.rumbling()) && padding < LOW => {
+                         ((LOW + TOP_UP - padding) as usize).min(room)
+                     }
+                     n => n,
+@@ -1625,7 +1635,9 @@ mod player {
+                 };
+                 frames[real..n].fill([0.0; 2]);
+                 let said = if voice.playing { speaker::drain_into(&mut spoken[..n]) } else { 0 };
+-                if haptics.playing || band.rumbling() {
++                if extra || haptics.playing || band.rumbling() {
++                    band.rumble.impact = super::super::dualsense::impact_floor();
++                    if extra { super::super::dualsense::native_mix::render(&mut frames[..n]); }
+                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                     for frame in &mut frames[..n] {
+                         *frame = band.push(rise.push(*frame).map(|x| x * gain));
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics/bluetooth.rs b/crates/larp-hle/src/modules/gameinput/haptics/bluetooth.rs
+index 4810fd2..c61ceef 100644
+--- a/crates/larp-hle/src/modules/gameinput/haptics/bluetooth.rs
++++ b/crates/larp-hle/src/modules/gameinput/haptics/bluetooth.rs
+@@ -454,6 +454,12 @@ mod stream {
+                     felt_since = None;
+                 }
+             }
++            let extra = !last && super::super::super::dualsense::pending();
++            if extra && felt == 0 {
++                felt = HAPTICS_TAIL;
++                flowing = false;
++                band.reset();
++            }
+             if felt == 0 && heard == 0 {
+                 next = None;
+             } else {
+@@ -477,6 +483,8 @@ mod stream {
+                 }
+                 let mut blocks_out = [[0u8; BLOCK_BYTES]; 2];
+                 if felt > 0 {
++                    band.rumble.impact = super::super::super::dualsense::impact_floor();
++                    if extra { super::super::super::dualsense::native_mix::render(&mut frames[..need]); }
+                     for frame in &mut frames[..need] {
+                         *frame = settle.push(louder.push(band.push(rise.push(*frame).map(|x| x * gain)), strength));
+                     }
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics/rumble.rs b/crates/larp-hle/src/modules/gameinput/haptics/rumble.rs
+index 384617b..bd7e731 100644
+--- a/crates/larp-hle/src/modules/gameinput/haptics/rumble.rs
++++ b/crates/larp-hle/src/modules/gameinput/haptics/rumble.rs
+@@ -32,6 +32,7 @@ pub(super) fn on() -> bool {
+ 
+ #[derive(Default)]
+ pub(super) struct Rumble {
++    pub(super) impact: u16,
+     level: [f32; 2],
+     phase: [f64; 2],
+ }
+@@ -40,7 +41,8 @@ impl Rumble {
+     /// The motors' next sample on the left and the right.
+     pub(super) fn next(&mut self) -> [f32; 2] {
+         let asked = ASKED.load(Ordering::Relaxed);
+-        self.at([(asked >> 16) as u16, asked as u16])
++        // Preserve the stronger of the two requests. Never sum motors.
++        self.at([((asked >> 16) as u16).max(self.impact), (asked as u16).max(self.impact)])
+     }
+ 
+     fn at(&mut self, asked: [u16; 2]) -> [f32; 2] {
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index ca55722..63a6642 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -231,6 +231,7 @@ pub(super) fn enabled() -> bool {
+ pub(super) fn sync_active_hooks() {
+     let active = enabled();
+     larp_loader::vehicle_notch::set_active(active);
++    larp_loader::weapon_key::set_enabled(active);
+     super::ps5_rumble::set_active(active);
+ }
+ 
+@@ -438,6 +439,9 @@ pub(super) fn triggers() -> Triggers {
+     // motor levels stand in only where those cannot be read.
+     let levels = if effects_hooked() { Triggers::default() } else { lock_triggers(&LEVELS) };
+     let raw = per_trigger(lock_triggers(&HOOKED), levels);
++    // Only missing events. Native intensity, side overrides, stiffness and
++    // release transitions remain downstream and are applied exactly once.
++    let raw = super::dualsense::supplement(raw);
+     let scaled = Triggers {
+         left: super::ps5_trigger::scale_encoded(raw.left, left),
+         right: super::ps5_trigger::scale_encoded(raw.right, right),
+@@ -920,6 +924,9 @@ pub(super) fn install_hook(exact: bool) {
+     // code is not running yet.
+     unsafe {
+         larp_loader::vehicle_notch::install(base, size, log, active);
++        larp_loader::weapon_key::install(base, size, log);
++        larp_loader::weapon_key::set_enabled(active);
++        super::dualsense::install(base);
+         super::ps5_rumble::set_active(active);
+         match super::ps5_rumble::install(base, size) {
+             Ok(()) => tracing::info!("PS5 rumble: the motors get the PS5 build's levels while a PlayStation pad is connected"),
+diff --git a/crates/larp-hle/src/modules/gameinput/seat.rs b/crates/larp-hle/src/modules/gameinput/seat.rs
+index c15a889..174f091 100644
+--- a/crates/larp-hle/src/modules/gameinput/seat.rs
++++ b/crates/larp-hle/src/modules/gameinput/seat.rs
+@@ -92,9 +92,10 @@ pub(super) fn sample(gameplay: impl FnOnce() -> bool) {
+     use ControllerOption::*;
+     let stiff = options::chosen(AlwaysOnStiffness).is_some_and(|level| level >= 0.5);
+     let gestures = touchpad::mode() != touchpad::TouchpadMode::Off;
++    let enhanced = super::dualsense::ready();
+     let seat = Seat {
+-        gameplay: (stiff || gestures) && gameplay(),
+-        place: if any(&[AimTrigger, ShootTrigger, BrakeTrigger, GasTrigger]) {
++        gameplay: (stiff || gestures || enhanced) && gameplay(),
++        place: if enhanced || any(&[AimTrigger, ShootTrigger, BrakeTrigger, GasTrigger]) {
+             crate::mouselook::trigger_place()
+         } else {
+             TriggerPlace::Unsure
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index eafd2fd..db15a42 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -26,6 +26,7 @@
+ //! at the launch by its environment variable and is in neither the file nor
+ //! the menu (`larp_game::settings::Setting::at_launch`).
+ 
++pub(crate) mod enhanced;
+ mod file;
+ mod menu;
+ pub(crate) use menu::cycle_overlay;
+@@ -70,7 +71,7 @@ struct Opt {
+ }
+ 
+ fn definitions() -> impl Iterator<Item = &'static Setting> {
+-    SETTINGS.iter().chain(panels::EXTRA)
++    SETTINGS.iter().chain(panels::EXTRA).chain(enhanced::EXTRA)
+ }
+ 
+ fn layer_default(def: &Setting) -> Option<&'static str> {
+@@ -444,7 +445,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+         | Target::RainFix
+         | Target::StickSensitivity(_)
+         | Target::StickCurve(_)
+-        | Target::Controller(_)
++        | Target::Controller(_) | Target::DualSense { .. }
+         | Target::PerfAlerts => None,
+         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
+         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+@@ -568,6 +569,7 @@ fn ours(def: &Setting, value: Option<f64>) {
+             use larp_gpu::overlay::perf::{self, Size};
+             perf::set_size(Size::of(value.unwrap_or_default() as u32));
+         }
++        Target::DualSense { env, .. } => crate::modules::gameinput::dualsense::apply_live(env, value),
+         Target::Controller(option) => crate::modules::gameinput::options::set(option, value.map(|v| v as f32)),
+         Target::PerfAlerts => {
+             use larp_gpu::overlay::advisor;
+@@ -646,7 +648,7 @@ fn ours_status(def: &Setting) -> String {
+         | Target::PanelScale
+         | Target::PerfOverlay
+         | Target::PanelKey(_)
+-        | Target::Controller(_)
++        | Target::Controller(_) | Target::DualSense { .. }
+         | Target::Field { .. }
+         | Target::OutputSize { .. } => String::new(),
+     }
+@@ -1152,7 +1154,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::RainFix
+             | Target::StickSensitivity(_)
+             | Target::StickCurve(_)
+-            | Target::Controller(_)
++            | Target::Controller(_) | Target::DualSense { .. }
+             | Target::PerfAlerts => None,
+         }
+     }
+@@ -1215,7 +1217,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::RainFix
+             | Target::StickSensitivity(_)
+             | Target::StickCurve(_)
+-            | Target::Controller(_)
++            | Target::Controller(_) | Target::DualSense { .. }
+             | Target::PerfAlerts => {}
+         }
+     }
+@@ -1971,6 +1973,20 @@ fn thread() -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn enhanced_settings_survive_a_native_controller_change() {
++        let mut file = file::File::parse("[dualsense]\nds_gait_step = on\nds_step_pulse = 0.02\nds_sprint_pulse = 0.04\nds_step_freq = 30\nds_step_stereo = on\nds_step_surface = on\nds_sfx_step = on\nds_rain = medium\nds_rain_in_vehicle = open\nds_gear_click = on\nds_crash_floor = 0.72\nds_crash_classic = on\n[controller]\ncontroller_wanted_stars = on\n");
++        file.set("controller_wanted_stars","off",larp_game::settings::Page::Controller);
++        let opts = options(Path::new("settings.ini"), &file);
++        let key = |name:&str| opts.iter().find(|o| o.def.key == name).and_then(Opt::written);
++        for (name, value) in [("controller_wanted_stars",0.0),("ds_gait_step",1.0),("ds_step_pulse",0.02),
++            ("ds_sprint_pulse",0.04),("ds_step_freq",30.0),("ds_step_stereo",1.0),("ds_step_surface",1.0),
++            ("ds_sfx_step",1.0),("ds_rain",0.008),("ds_rain_in_vehicle",1.0),("ds_gear_click",1.0),
++            ("ds_crash_floor",0.72),("ds_crash_classic",1.0)] {
++            assert_eq!(key(name),Some(value),"{}",name);
++        }
++    }
++
+     #[test]
+     fn taa_off_survives_boot_and_live_upscaler_switches() {
+         let file = file::File::parse("taa = 0\n");
+diff --git a/crates/larp-hle/src/settings/enhanced.rs b/crates/larp-hle/src/settings/enhanced.rs
+new file mode 100644
+index 0000000..7557245
+--- /dev/null
++++ b/crates/larp-hle/src/settings/enhanced.rs
+@@ -0,0 +1,268 @@
++//! F10-only local options. Keep them out of the launcher and shared graphics profiles.
++use larp_game::settings::{Choice, Page, Setting, Target, When};
++const fn c(text: &'static str, value: f64) -> Choice {
++    Choice { text, value }
++}
++const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
++pub(crate) const EXTRA: &[Setting] = &[
++    Setting {
++        key: "ds_wheel_free",
++        page: Page::Controller,
++        label: "Release triggers in weapon wheel",
++        about: "Free the triggers when the radial wheel opens on foot. Follows your button mapping.",
++        target: Target::DualSense {
++            env: "LARP_DS_WHEEL_FREE",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_weapon_profile",
++        page: Page::Controller,
++        label: "Weapon feedback",
++        about: "Give each recognized weapon its own break point and firing pulse. Grenades click at the end of R2.",
++        target: Target::DualSense {
++            env: "LARP_DS_WEAPON_PROFILE",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_pedal_fill",
++        page: Page::Controller,
++        label: "Pedal feedback",
++        about: "Add light resistance to an idle pedal when coasting or reversing. Existing pedal effects take priority.",
++        target: Target::DualSense {
++            env: "LARP_DS_PEDAL_FILL",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_brake_end",
++        page: Page::Controller,
++        label: "Brake at full travel",
++        about: "Vibrate near the end of L2 when braking fully.",
++        target: Target::DualSense {
++            env: "LARP_DS_BRAKE_END",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_gear_click",
++        page: Page::Controller,
++        label: "Gear trigger click",
++        about: "Pulse the triggers on gear changes and then return to the pedal effects.",
++        target: Target::DualSense {
++            env: "LARP_DS_GEAR_CLICK",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_crash_floor",
++        page: Page::Controller,
++        label: "Crash haptic threshold",
++        about: "A strong vibration while driving triggers a brief impact. Higher thresholds give fewer impacts.",
++        target: Target::DualSense {
++            env: "LARP_DS_CRASH_FLOOR",
++            default: "0.72",
++        },
++        choices: &[
++            c("off", 0.0),
++            c("0.5", 0.5),
++            c("0.6", 0.6),
++            c("0.72", 0.72),
++            c("0.8", 0.8),
++            c("0.9", 0.9),
++            c("1", 1.0),
++        ],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_crash_classic",
++        page: Page::Controller,
++        label: "Crash classic motors",
++        about: "Keep a short motor tail after a driving impact. The stronger motor request wins.",
++        target: Target::DualSense {
++            env: "LARP_DS_CRASH_CLASSIC",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_gait_step",
++        page: Page::Controller,
++        label: "Gait footsteps",
++        about: "Follow the timing of each foot in the walking animation.",
++        target: Target::DualSense {
++            env: "LARP_DS_GAIT_STEP",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_step_pulse",
++        page: Page::Controller,
++        label: "Walk step amplitude",
++        about: "Choose the pulse strength when walking or jogging. Zero turns it off.",
++        target: Target::DualSense {
++            env: "LARP_DS_STEP_PULSE",
++            default: "0.02",
++        },
++        choices: &[
++            c("0", 0.0),
++            c("0.005", 0.005),
++            c("0.0075", 0.0075),
++            c("0.01", 0.01),
++            c("0.015", 0.015),
++            c("0.02", 0.02),
++            c("0.03", 0.03),
++            c("0.04", 0.04),
++            c("0.05", 0.05),
++        ],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_sprint_pulse",
++        page: Page::Controller,
++        label: "Sprint step amplitude",
++        about: "Choose the pulse strength when sprinting. Zero turns it off.",
++        target: Target::DualSense {
++            env: "LARP_DS_SPRINT_PULSE",
++            default: "0.04",
++        },
++        choices: &[
++            c("0", 0.0),
++            c("0.01", 0.01),
++            c("0.02", 0.02),
++            c("0.03", 0.03),
++            c("0.04", 0.04),
++            c("0.05", 0.05),
++        ],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_step_freq",
++        page: Page::Controller,
++        label: "Step thump Hz",
++        about: "Set the frequency of the footstep pulse in Hz.",
++        target: Target::DualSense {
++            env: "LARP_DS_STEP_FREQ",
++            default: "30",
++        },
++        choices: &[
++            c("20", 20.0),
++            c("30", 30.0),
++            c("40", 40.0),
++            c("50", 50.0),
++            c("65", 65.0),
++            c("80", 80.0),
++            c("100", 100.0),
++            c("120", 120.0),
++        ],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_step_stereo",
++        page: Page::Controller,
++        label: "Stereo footsteps",
++        about: "Feel left and right steps on their corresponding sides.",
++        target: Target::DualSense {
++            env: "LARP_DS_STEP_STEREO",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_step_surface",
++        page: Page::Controller,
++        label: "Surface-aware steps",
++        about: "Use softer footsteps on grass, sand, dirt and other soft ground.",
++        target: Target::DualSense {
++            env: "LARP_DS_STEP_SURFACE",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_sfx_step",
++        page: Page::Controller,
++        label: "SFX-Mix step detector",
++        about: "Use step sounds to help time footsteps when animation data is missing.",
++        target: Target::DualSense {
++            env: "LARP_DS_SFX_STEP",
++            default: "on",
++        },
++        choices: SWITCH,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_rain",
++        page: Page::Controller,
++        label: "Rain haptics",
++        about: "Feel individual raindrops outdoors. Cover and shelter reduce the effect.",
++        target: Target::DualSense {
++            env: "LARP_DS_RAIN",
++            default: "medium",
++        },
++        choices: &[
++            c("off", 0.0),
++            c("light", 0.003),
++            c("medium", 0.008),
++            c("hard", 0.018),
++        ],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_rain_in_vehicle",
++        page: Page::Controller,
++        label: "Rain in vehicles",
++        about: "Allow rain feedback in open vehicles, in all vehicles or in none.",
++        target: Target::DualSense {
++            env: "LARP_DS_RAIN_IN_VEHICLE",
++            default: "open",
++        },
++        choices: &[c("off", 0.0), c("open", 1.0), c("all", 2.0)],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_rain_look_up",
++        page: Page::Controller,
++        label: "Rain look-up boost",
++        about: "Make raindrops stronger when you look up.",
++        target: Target::DualSense {
++            env: "LARP_DS_RAIN_LOOK_UP",
++            default: "off",
++        },
++        choices: &[c("off", 0.0), c("little", 1.0), c("high", 2.0)],
++        when: When::Now,
++        env: None,
++    },
++];
+diff --git a/crates/larp-hle/src/settings/menu/catalog.rs b/crates/larp-hle/src/settings/menu/catalog.rs
+index 7d792c9..3dcdd62 100644
+--- a/crates/larp-hle/src/settings/menu/catalog.rs
++++ b/crates/larp-hle/src/settings/menu/catalog.rs
+@@ -87,6 +87,29 @@ const PLAYSTATION: &[Group] = &[
+         Item::Option("controller_swipe_left_hold"), Item::Option("controller_swipe_right"),
+         Item::Option("controller_swipe_right_hold"),
+     ]),
++    group("Enhanced driving and weapons", &[
++        Item::Option("ds_weapon_profile"),
++        Item::Option("ds_wheel_free"),
++        Item::Option("ds_pedal_fill"),
++        Item::Option("ds_brake_end"),
++        Item::Option("ds_gear_click"),
++        Item::Option("ds_crash_floor"),
++        Item::Option("ds_crash_classic"),
++    ]),
++    group("Footsteps", &[
++        Item::Option("ds_gait_step"),
++        Item::Option("ds_step_pulse"),
++        Item::Option("ds_sprint_pulse"),
++        Item::Option("ds_step_freq"),
++        Item::Option("ds_step_stereo"),
++        Item::Option("ds_step_surface"),
++        Item::Option("ds_sfx_step"),
++    ]),
++    group("Weather", &[
++        Item::Option("ds_rain"),
++        Item::Option("ds_rain_in_vehicle"),
++        Item::Option("ds_rain_look_up"),
++    ]),
+ ];
+ 
+ /// Whether a setting can do something in this run. One whose controller is not
+@@ -894,7 +917,7 @@ mod tests {
+         for def in pads {
+             assert!(items.contains(&Item::Option(def.key)), "{}", def.key);
+         }
+-        assert_eq!(groups(Tab::DualSense).iter().map(|g| g.title).collect::<Vec<_>>(), ["Controller", "Sound and light", "Touchpad"]);
++        assert_eq!(groups(Tab::DualSense).iter().map(|g| g.title).collect::<Vec<_>>(), ["Controller", "Sound and light", "Touchpad", "Enhanced driving and weapons", "Footsteps", "Weather"]);
+     }
+ 
+     /// What a PS4 controller has too says so, and nothing else does: read from
+diff --git a/crates/larp-hle/src/vehicle.rs b/crates/larp-hle/src/vehicle.rs
+index 4afb729..5a0f36e 100644
+--- a/crates/larp-hle/src/vehicle.rs
++++ b/crates/larp-hle/src/vehicle.rs
+@@ -378,6 +378,20 @@ fn in_play(base: usize) -> bool {
+     }
+ }
+ 
++/// True while the game world is running (not a frontend or pause menu) and
++/// the local player is on foot (not in any vehicle).
++pub(crate) fn on_foot_gameplay() -> bool {
++    let base = BASE.load(Ordering::Acquire);
++    base != 0 && in_play(base) && seat() == Seat::None
++}
++
++/// Whether the title is in play now: no menu, pause or loading, a local
++/// player there. `true` when unhooked (nothing known).
++pub(crate) fn playing() -> bool {
++    let base = BASE.load(Ordering::Acquire);
++    base == 0 || in_play(base)
++}
++
+ /// Whether the supported title has a local player and gameplay input is active.
+ pub(crate) fn in_world() -> bool {
+     let base = BASE.load(Ordering::Acquire);
+@@ -715,6 +729,67 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
+     }
+ }
+ 
++/// The local player's horizontal world position (packed local position plus
++/// its 32 m sector), used to tell real motion from animation-only leg swings
++/// (crouching, taking cover, or pushing against an obstacle while idle).
++pub(crate) fn local_player_xy() -> Option<[f32; 2]> {
++    let base = BASE.load(Ordering::Acquire);
++    if base == 0 || !in_play(base) || seat() != Seat::None {
++        return None;
++    }
++    // SAFETY: build 1.0.2.1 globals and the local player pointer are checked.
++    unsafe {
++        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
++        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
++            return None;
++        }
++        let x = ((player + 0x70) as *const f32).read_unaligned();
++        let y = ((player + 0x74) as *const f32).read_unaligned();
++        let sector = ((player + 0x7c) as *const u32).read_unaligned();
++        let sx = f32::from((sector & 0xffff) as u16 as i16);
++        let sy = f32::from((sector >> 16) as u16 as i16);
++        let p = [x + 32.0 * sx, y + 32.0 * sy];
++        p.iter().all(|v| v.is_finite()).then_some(p)
++    }
++}
++
++/// Animation gait phase for on-foot footsteps: the local player's ECS ped
++/// component `0x14` (leg-swing channels) as two antiphase floats at
++/// `+0x0c4` (one foot) and `+0x0d4` (the other). Positive peaks ~0.25-0.50
++/// alternate between the channels at real footfall
++/// cadence (walk ~2.04 steps/s, sprint ~3.39 steps/s) and the channels remain
++/// near 0 at idle. Returns `None` outside on-foot gameplay or if the component
++/// is unavailable.
++pub(crate) fn gait_foot_phase() -> Option<(f32, f32)> {
++    let base = BASE.load(Ordering::Acquire);
++    if base == 0 || !in_play(base) || seat() != Seat::None {
++        return None;
++    }
++    // SAFETY: build 1.0.2.1 globals, local player pointer and ECS tables are
++    // pointer-checked; the component read is bounded by its validated element.
++    unsafe {
++        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
++        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
++            return None;
++        }
++        let handle = ((player + 0x9c) as *const u32).read_unaligned();
++        if (handle & 0x003e_0000) != 0x0006_0000 {
++            return None;
++        }
++        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
++        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
++        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
++        let (comp, elem_size) =
++            ecs_slot_with_size((handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, 0x14)?;
++        if elem_size < 0x0d8 {
++            return None;
++        }
++        let x = ((comp + 0x0c4) as *const f32).read_unaligned();
++        let y = ((comp + 0x0d4) as *const f32).read_unaligned();
++        (x.is_finite() && y.is_finite()).then_some((x, y))
++    }
++}
++
+ /// Whether the game's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
+ /// camera director is currently active.
+ pub fn is_cinematic_camera_active() -> bool {
+diff --git a/crates/larp-loader/src/lib.rs b/crates/larp-loader/src/lib.rs
+index e113fba..06aee72 100644
+--- a/crates/larp-loader/src/lib.rs
++++ b/crates/larp-loader/src/lib.rs
+@@ -30,6 +30,7 @@ mod script_guard;
+ mod script_report;
+ mod detour;
+ pub mod vehicle_notch;
++pub mod weapon_key;
+ mod hooks;
+ pub mod prepare;
+ mod after;
+diff --git a/crates/larp-loader/src/vehicle_notch.rs b/crates/larp-loader/src/vehicle_notch.rs
+index 10a8001..c8ff4b1 100644
+--- a/crates/larp-loader/src/vehicle_notch.rs
++++ b/crates/larp-loader/src/vehicle_notch.rs
+@@ -63,6 +63,51 @@ static PAD: AtomicUsize = AtomicUsize::new(0);
+ /// The last decision logged, to log changes only.
+ static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+ 
++/// Whether the player is in a vehicle, as the producer last found it (each
++/// frame while active).
++// Observe the gear from the same vehicle sample as the factory R2 notch.
++// No second producer or feedback writer.
++static GEAR: AtomicI32 = AtomicI32::new(-1);
++static PREV_GEAR: AtomicI32 = AtomicI32::new(-1);
++static GEAR_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static CAR: AtomicUsize = AtomicUsize::new(0);
++pub fn clock_ms() -> u64 {
++    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
++    START.elapsed().as_millis() as u64
++}
++pub fn gear_edge_ms() -> u64 { GEAR_EDGE.load(Ordering::Acquire) }
++pub fn gear_change() -> (i32, i32) { (PREV_GEAR.load(Ordering::Relaxed), GEAR.load(Ordering::Relaxed)) }
++fn gear_edge(prev:i32,gear:i32)->bool { (0..=32).contains(&prev) && (0..=32).contains(&gear) && gear!=prev }
++fn note_gear(vehicle:usize, gear:i32) {
++    let same = CAR.swap(vehicle,Ordering::Relaxed)==vehicle;
++    let prev=GEAR.swap(gear,Ordering::Relaxed);
++    if !same || !(0..=32).contains(&gear) {
++        GEAR_EDGE.store(0,Ordering::Release);
++    } else if gear_edge(prev,gear) {
++        PREV_GEAR.store(prev,Ordering::Relaxed);
++        GEAR_EDGE.store(clock_ms(),Ordering::Release);
++    }
++}
++
++static IN_VEHICLE: AtomicBool = AtomicBool::new(false);
++
++/// Whether the player is in a vehicle (as of the title's last frame; false
++/// while the notch is not active).
++pub fn in_vehicle() -> bool {
++    ACTIVE.load(Ordering::Relaxed) && IN_VEHICLE.load(Ordering::Acquire)
++}
++
++/// The class of the player's vehicle (`vehicle+250`), `u32::MAX` when none.
++static CLASS: AtomicU32 = AtomicU32::new(u32::MAX);
++
++/// The class of the player's vehicle (`vehicle+250`: 8 motorcycles, 13
++/// bicycles, 14 boats as in the title's family of games), `None` when not
++/// in one or while the notch is not active.
++pub fn vehicle_class() -> Option<u8> {
++    let class = CLASS.load(Ordering::Relaxed);
++    (in_vehicle() && class != u32::MAX).then_some(class as u8)
++}
++
+ /// Enables or disables the PS5 R2 notch at runtime (e.g. when a PlayStation
+ /// pad connects or disconnects after startup).
+ pub fn set_active(on: bool) {
+@@ -134,6 +179,15 @@ extern "system" fn producer(owner: usize, player: usize) -> u8 {
+ /// # Safety
+ /// `owner` and `player` are what the title passes its vehicle producer.
+ unsafe fn notch(owner: usize, player: usize) {
++    // Keep the last complete sample valid while looking up the next one.
++    struct Sample(bool);
++    impl Drop for Sample {
++        fn drop(&mut self) {
++            if !self.0 { note_gear(0, -1); }
++            IN_VEHICLE.store(self.0, Ordering::Release);
++        }
++    }
++    let mut sample = Sample(false);
+     if owner == 0 || player == 0 {
+         return;
+     }
+@@ -150,11 +204,23 @@ unsafe fn notch(owner: usize, player: usize) {
+         if vehicle == 0 {
+             return;
+         }
++        sample.0 = true;
+         let class = *((vehicle + 250) as *const u8);
++        if CLASS.swap(u32::from(class), Ordering::Relaxed) != u32::from(class) {
++            tracing::info!(class, "vehicle: the player's vehicle class");
++        }
+         if class == 8 {
++            note_gear(0,-1);
+             return;
+         }
+         let vehicle_id = *((vehicle + 156) as *const u32);
++        // Same supported title and live producer thread as the other component reads.
++        const COMPONENT_10: usize = 0x505_6860;
++        let gear = match at::<Lookup>(COMPONENT_10)(vehicle_id) {
++            0 => -1,
++            c => *((c + 0xd4) as *const i32),
++        };
++        note_gear(vehicle, gear);
+         let mode = at::<Mode>(CONTROL_MODE)(player);
+         let simple = (mode & !2) == 0 || mode == 3;
+         let (mut key, mut other) = (0u32, 0u32);
+@@ -280,6 +346,11 @@ pub unsafe fn install(base: usize, size: usize, log: bool, active: bool) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn gear_edges_ignore_invalid_first_and_unchanged_reads() {
++        assert!(gear_edge(3,4) && gear_edge(4,3));
++        for (a,b) in [(-1,2),(2,-1),(33,3),(3,33),(3,3)] { assert!(!gear_edge(a,b)); }
++    }
+     #[test]
+     fn decisions() {
+         let mut r = -1.0;
+diff --git a/crates/larp-loader/src/weapon_key.rs b/crates/larp-loader/src/weapon_key.rs
+new file mode 100644
+index 0000000..5f835c1
+--- /dev/null
++++ b/crates/larp-loader/src/weapon_key.rs
+@@ -0,0 +1,149 @@
++//! The weapon in the player's hands, as the title's weapon trigger producer
++//! sees it: its hash and its group.
++//!
++//! Beside the vehicle producer, the title's per-frame trigger producer caller
++//! (Xbox `0x140d1ab40`) runs a weapon producer (`0x140d1ac80`). It finds the
++//! weapon the player holds and asks `0x140d1b090` for the key its trigger
++//! effects go by (0 when the hands are empty). This wraps that one call: from
++//! the weapon it is given, it reads the weapon's hash (`+0x28`, then `+0x20`;
++//! the hash Kerosene's weapon list and the `WEAPON` natives use) and, when
++//! that changes, the weapon's group, with the function the title's own
++//! `GET_WEAPONTYPE_GROUP` handler (`0x144a87c60`) calls (`0x14213c320`, a
++//! lookup in the weapon definitions). Groups are `joaat("GROUP_<NAME>")`.
++//! Nothing else changes.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
++
++/// The key's call in the weapon producer, the function it calls, and the
++/// title's weapon group lookup.
++const CALL_SITE: usize = 0xd1_ace2;
++const KEY_OF: usize = 0xd1_b090;
++const GROUP_OF: usize = 0x213_c320;
++
++#[cfg_attr(not(windows), allow(dead_code))]
++const EXPECTED_CALL: [u8; 5] = {
++    let rel = (KEY_OF as isize - (CALL_SITE + 5) as isize) as i32;
++    let b = rel.to_le_bytes();
++    [0xE8, b[0], b[1], b[2], b[3]]
++};
++
++#[cfg_attr(not(windows), allow(dead_code))]
++type KeyOf = extern "system" fn(*mut u32, usize) -> u32;
++#[cfg_attr(not(windows), allow(dead_code))]
++type GroupOf = extern "system" fn(u32) -> u32;
++
++static BASE: AtomicUsize = AtomicUsize::new(0);
++static LOG: AtomicBool = AtomicBool::new(false);
++/// Whether anything reads the weapon (the Enhanced trigger style). Off: the
++/// wrapper only calls the title's function and returns its result.
++static ENABLED: AtomicBool = AtomicBool::new(false);
++/// Lowest address taken for a pointer in the chain below.
++const MIN_PTR: usize = 0x1_0000;
++/// The hash of the weapon in the player's hands (0: none).
++static HASH: AtomicU32 = AtomicU32::new(0);
++/// Its group (0: none, or not known).
++static GROUP: AtomicU32 = AtomicU32::new(0);
++
++/// Turns the weapon reading on (the Enhanced trigger style) or off. Off, the
++/// hash and group go back to 0 and the wrapped call does nothing more than
++/// the title's own.
++pub fn set_enabled(on: bool) {
++    if ENABLED.swap(on, Ordering::Relaxed) && !on {
++        HASH.store(0, Ordering::Relaxed);
++        GROUP.store(0, Ordering::Relaxed);
++    }
++}
++
++/// Whether `p` may be one of the title's heap pointers: not null or near it,
++/// and aligned for what is read through it.
++fn plausible(p: usize, align: usize) -> bool {
++    p >= MIN_PTR && p % align == 0
++}
++
++/// The hash of the weapon in the player's hands, 0 when none (or before the
++/// title's weapon producer has run).
++pub fn hash() -> u32 {
++    HASH.load(Ordering::Relaxed)
++}
++
++/// The group of the weapon in the player's hands (`joaat("GROUP_PISTOL")`
++/// and so on), 0 when none or not known.
++pub fn group() -> u32 {
++    GROUP.load(Ordering::Relaxed)
++}
++
++#[cfg_attr(not(windows), allow(dead_code))]
++extern "system" fn key_of(out: *mut u32, held: usize) -> u32 {
++    let base = BASE.load(Ordering::Relaxed);
++    let addr = base + KEY_OF;
++    // SAFETY: the title's function at `KEY_OF`, with the arguments the title
++    // passes it at this call.
++    let original: KeyOf = unsafe { std::mem::transmute_copy(&addr) };
++    let result = original(out, held);
++    if !ENABLED.load(Ordering::Relaxed) {
++        return result;
++    }
++    // SAFETY: `held` is the weapon the title just passed its own key function,
++    // which follows this same chain (`+0x28`, then the definition) on this
++    // thread a moment before; each step is checked to be a plausible,
++    // aligned pointer before it is read.
++    let hash = unsafe {
++        let definition = if plausible(held, 8) {
++            ((held + 0x28) as *const usize).read()
++        } else {
++            0
++        };
++        if plausible(definition, 4) {
++            ((definition + 0x20) as *const u32).read()
++        } else {
++            0
++        }
++    };
++    if HASH.swap(hash, Ordering::Relaxed) != hash {
++        let group = if hash == 0 {
++            0
++        } else {
++            let addr = base + GROUP_OF;
++            // SAFETY: the title's weapon group lookup, which its own native
++            // handler calls with a weapon hash on the script thread; this is
++            // the title's frame update, and the lookup only reads.
++            let lookup: GroupOf = unsafe { std::mem::transmute_copy(&addr) };
++            lookup(hash)
++        };
++        GROUP.store(group, Ordering::Relaxed);
++        if LOG.load(Ordering::Relaxed) {
++            tracing::info!("weapon: {hash:#010x} group {group:#010x}");
++        }
++    }
++    result
++}
++
++/// Wraps the weapon producer's key call. `log` logs each new weapon.
++///
++/// # Safety
++/// `base` is the mapped title image (`size` bytes) and title code is not
++/// running yet.
++#[cfg(windows)]
++pub unsafe fn install(base: usize, size: usize, log: bool) {
++    if CALL_SITE + 5 > size || GROUP_OF >= size {
++        return;
++    }
++    BASE.store(base, Ordering::Relaxed);
++    LOG.store(log, Ordering::Relaxed);
++    // SAFETY: inside the mapped image, `key_of` has the key function's
++    // signature and lives for the process, and nothing of the image runs yet.
++    // `call_site` compares the five bytes first: on another build nothing is
++    // written. The wrapper always calls the title's function and returns its
++    // result unchanged; it reads the weapon only while `set_enabled(true)`.
++    if let Err(error) = unsafe {
++        crate::detour::call_site(
++            base + CALL_SITE,
++            &EXPECTED_CALL,
++            key_of as *const () as usize,
++        )
++    } {
++        tracing::warn!(%error, "weapon: not installed (another build?)");
++        return;
++    }
++    tracing::info!("weapon: the triggers know the weapon in the player's hands and its group");
++}

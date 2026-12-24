@@ -1,6 +1,8 @@
 # Build and verify on Windows x64
 
-The release consists of a .NET Framework installer and two sets of MSDelta differences. It requires the official Windows x64 0.9.0 launcher and runtime locally. No game files are needed to build or test it.
+Use the official [v0.9.2 Windows x64 build](https://git.gtahub.st/skuza/vodka/releases/tag/v0.9.2). The verified archive SHA-256 is `8661734d7297ecf32f295c882f81f193d0ed5b208aa2a840608133d46a92fb3c`.
+
+The release consists of a .NET Framework installer and two sets of MSDelta differences. It requires the official Windows x64 0.9.2 launcher and runtime locally. No game files are needed to build or test it.
 
 ## Apply the source patch
 
@@ -9,11 +11,11 @@ Start at this repository's root in PowerShell. Use a fresh official VODKA source
 ```powershell
 $project = (Get-Location).Path
 $source = 'D:\build\vodka'
-$official = 'D:\build\official-0.9.0'
+$official = 'D:\build\official-0.9.2'
 $rebuilt = 'D:\build\enhanced'
-$patch = Join-Path $project 'patches\dualsense-0.9.0.patch'
+$patch = Join-Path $project 'patches\dualsense-0.9.2.patch'
 
-if ((git -C $source rev-parse HEAD) -ne 'e71f45ab581e2a6e4562e3dd4413ee72a29add5b') { throw 'Wrong source revision' }
+if ((git -C $source rev-parse HEAD) -ne '330ec3044bb28214297d22537148ecd81efd78fd') { throw 'Wrong source revision' }
 if (git -C $source status --porcelain) { throw 'Start with a clean checkout' }
 git -C $source apply --check $patch
 if ($LASTEXITCODE) { throw 'Source mismatch' }
@@ -35,11 +37,15 @@ $env:CARGO_TARGET_DIR = Join-Path $source 'target'
 $map = "--remap-path-prefix=$HOME=/build" + [char]31 + "--remap-path-prefix=$($HOME.Replace('\','/'))=/build"
 if ($env:CARGO_HOME) { $map += [char]31 + "--remap-path-prefix=$env:CARGO_HOME=/deps" }
 $env:CARGO_ENCODED_RUSTFLAGS = $map + [char]31 + '-C' + [char]31 + 'target-cpu=x86-64-v3'
+$env:CARGO_PROFILE_RELEASE_LTO = 'fat'
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
 cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
 if ($LASTEXITCODE) { throw 'Runtime build failed' }
 New-Item -ItemType Directory -Force -Path $rebuilt | Out-Null
 Copy-Item 'target\x86_64-pc-windows-msvc\release\vodka.exe' $rebuilt
-cargo test --locked -p larp-hle --lib -- gameinput:: settings:: --test-threads=1
+$env:CARGO_PROFILE_RELEASE_LTO = $null
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $null
+cargo test --locked -p larp-hle -p larp-game -p larp-loader --lib -- gameinput:: settings:: vehicle_notch:: --test-threads=1
 if ($LASTEXITCODE) { throw 'Input tests failed' }
 
 Set-Location "$source\launcher"
@@ -59,16 +65,18 @@ Set-Location $project
 .\tools\Build-Installer.ps1 -Official $official -Rebuilt $rebuilt
 ```
 
-The build script uses Windows' MSDelta library and the .NET Framework 4.8 C# compiler. It verifies the hashes of the official inputs, checks the build IDs, then reconstructs each block to verify the differences. The test suite covers installation, interruption, refusal of modified inputs, a locked file, recovery and rollback in a temporary folder. It never starts the game.
+The build script uses Windows' MSDelta library and the .NET Framework 4.8 C# compiler. It verifies the hashes of the official inputs, checks the build IDs, then reconstructs each block to verify the differences. The tests run in a temporary folder with a mock desktop. They cover installation, interruption, modified inputs, a locked file, legacy shortcuts, user edits and rollback. The final EXE is tested again using a stub for quick play. Both reconstructed files must match the local build and both restored programs must match the official originals. No game is launched.
 
-Only publish `out/gta6-dualsense-enhanced-0.9.0-win-x64.exe` and `out/SHA256SUMS.txt`. Build timestamps and toolchains can affect hashes. Never package the development folders, a personal installation or a test tree.
+The launcher UI uses upstream sources unchanged. It is rebuilt alongside the runtime so the two programs share a build ID. The 0.9.2.1 release uses local integration ID `8c042a12e847-20261224074425`. You can reproduce the source tree by applying this repository's patch to the upstream revision. Build IDs depend on your own commit and build time.
+
+Only publish `out/gta6-dualsense-enhanced-0.9.2-win-x64.exe` and `out/SHA256SUMS.txt`. Build timestamps and toolchains can affect hashes. Never package the development folders, a personal installation or a test tree.
 
 ## Verify an existing download
 
 Compare the output with the checksum on the release page before running the installer.
 
 ```powershell
-Get-FileHash .\gta6-dualsense-enhanced-0.9.0-win-x64.exe -Algorithm SHA256
+Get-FileHash .\gta6-dualsense-enhanced-0.9.2-win-x64.exe -Algorithm SHA256
 ```
 
 The installer checks both original hashes in [make_delta.py](tools/make_delta.py) and embeds each expected result hash. Official updates may change either executable. Restore first and wait for a matching patch.
