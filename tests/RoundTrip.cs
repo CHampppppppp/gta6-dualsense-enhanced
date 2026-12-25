@@ -15,6 +15,39 @@ internal static class RoundTrip
         try{test();}catch(IOException){refused=true;}catch(InvalidDataException){refused=true;}
         Verify(refused, name);
     }
+    static void Upgrade(string folder, string previousInstaller) {
+        const string releaseHash="26831ba09d20d3b17d8069d6898daba447d814a7832eeb020f55fa24596ba7c1";
+        Verify(Package.Digest(previousInstaller)==releaseHash,"verified 0.9.2.1 installer");
+        var old=Assembly.LoadFile(Path.GetFullPath(previousInstaller)).GetType("Package",true)
+            .GetMethod("Run",BindingFlags.Static|BindingFlags.NonPublic);
+        Action<int> nop=n=>{};
+        old.Invoke(null,new object[]{folder,false,nop});
+        Verify(Package.Inspect(folder)==Package.State.Previous,"recognize previous release");
+        string backup=Path.Combine(folder,Package.Backup,Package.Files[1]+".original");
+        string saved=backup+".saved";
+        File.Move(backup,saved);
+        Reject(()=>Package.Run(folder,false,nop),"upgrade refuses missing backup");
+        File.WriteAllText(backup,"corrupt");
+        Reject(()=>Package.Run(folder,false,nop),"upgrade refuses corrupt backup");
+        Verify(Package.Inspect(folder)==Package.State.Previous,"bad backups leave previous release working");
+        File.Delete(backup);
+        File.Move(saved,backup);
+        bool swapped=false;
+        Reject(()=>Package.Run(folder,false,n=>{
+            if(n==65){
+                swapped=Package.Inspect(folder)==Package.State.Mixed;
+                throw new IOException("interrupted upgrade");
+            }
+        }),"interrupt upgrade between replacements");
+        Verify(swapped && Package.Inspect(folder)==Package.State.Previous,"rollback to previous release");
+        Package.Run(folder,false,nop);
+        Verify(Package.Inspect(folder)==Package.State.Enhanced,"update in place from 0.9.2.1");
+        for(int i=0;i<Package.Files.Length;i++)
+            Verify(Package.Digest(Path.Combine(folder,Package.Backup,Package.Files[i]+".original"))==Hashes.Original[i],
+                   "retain stock backup of "+Package.Files[i]);
+        Package.Run(folder,true,nop);
+        Verify(Package.Inspect(folder)==Package.State.Original,"restore official files after upgrade");
+    }
     [STAThread]
     static void Main(string[] args) {
         // Use a new tree. The supplied official directory is always read-only.
@@ -74,6 +107,8 @@ internal static class RoundTrip
             Reject(()=>Package.Run(p,false,nop),"partial installation requires recovery");
             Package.Run(p,true,nop);
             Verify(Package.Inspect(p)==Package.State.Original && File.ReadAllText(script)=="customized","recover mixed pair and keep custom script");
+            if(args.Length>1) Upgrade(p,args[1]);
+            Verify(File.ReadAllText(script)=="customized" && File.ReadAllText(Path.Combine(p,"My game.lnk"))=="personal shortcut","user launch paths preserved");
             Verify(untouched.All(f=>File.ReadAllText(Path.Combine(p,f))=="DSE fixture"),"config, keys, saves, cache, mods and plugins unchanged");
         } finally {
             foreach (string path in Directory.GetFiles(parent,"*",SearchOption.AllDirectories)) File.Delete(path);

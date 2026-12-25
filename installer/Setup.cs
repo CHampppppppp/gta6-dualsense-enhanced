@@ -80,7 +80,7 @@ internal sealed class Setup : Form
         };
         secondary.Click+=async (s,e)=>{
             if (busy) return;
-            if (!finished && target!=null && state==Package.State.Enhanced) await Execute(true);
+            if (!finished && target!=null && (state==Package.State.Enhanced || state==Package.State.Previous)) await Execute(true);
             else Close();
         };
         pick.Click+=(s,e)=>Browse();
@@ -126,9 +126,15 @@ internal sealed class Setup : Form
                 summary.Text=T("检测到上次安装未完成","Incomplete installation");
                 hint.Text=T("请先恢复原程序。恢复完成后，可以重新打开安装器继续安装。","Restore the original programs first. You can then reopen this installer to try again.");
                 action.Text=T("恢复原版","Restore original");
+            } else if(state==Package.State.Previous) {
+                summary.Text=T("可从增强版 0.9.2.1 升到 0.9.2.2","Update DualSense Enhanced from 0.9.2.1 to 0.9.2.2");
+                hint.Text=T("关闭游戏和 VODKA 后直接更新。安装器会校验并保留原版备份。更新后，切换键鼠时手柄通话会继续播放。",
+                    "Close the game and VODKA. Updating keeps your original backup and lets calls stay on the controller when you switch to keyboard or mouse.");
+                action.Text=T("更新增强功能","Update enhancement");
+                secondary.Text=T("恢复原版","Restore original");
             } else if(state==Package.State.Enhanced) {
                 step.Text=T("3 / 3   已安装","3 / 3   Installed");
-                summary.Text=T("DualSense 增强功能已启用","DualSense Enhanced is already installed");
+                summary.Text=T("DualSense 增强版 0.9.2.2 已启用","DualSense Enhanced 0.9.2.2 is installed");
                 hint.Text=T("照常启动游戏即可。在 F10 → DualSense 调整手感。更新 VODKA 前，请点「恢复原版」。","Start the game as usual. Adjust feedback in F10 → DualSense. Restore the original programs before updating VODKA.");
                 action.Text=T("关闭","Close"); secondary.Text=T("恢复原版","Restore original"); bar.Value=100;
             } else {

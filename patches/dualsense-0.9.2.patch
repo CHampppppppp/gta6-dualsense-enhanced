@@ -115,7 +115,7 @@ index 541e2f9..2fd14b6 100644
      let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
      let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
 diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
-index 7146282..1bfb539 100644
+index 7146282..943d7ce 100644
 --- a/crates/larp-hle/src/modules/gameinput.rs
 +++ b/crates/larp-hle/src/modules/gameinput.rs
 @@ -43,6 +43,7 @@ pub mod options;
@@ -126,7 +126,21 @@ index 7146282..1bfb539 100644
  pub(crate) mod remap;
  mod seat;
  pub(crate) mod sticks;
-@@ -3251,6 +3252,7 @@ impl State {
+@@ -476,10 +477,9 @@ pub(crate) fn keyboard_in_use() -> bool {
+ }
+ 
+ /// Whether the PlayStation pad is not the one in use: the keyboard and mouse,
+-/// or another pad that is still connected, was used last. It then gives
+-/// nothing back (no haptics, trigger resistance or speaker) until it is
+-/// pressed or moved again; its motors stop as [`follow_pad_in_use`] leaves it
+-/// out.
++/// or another pad that is still connected, was used last. This pauses
++/// haptics and trigger resistance. Speaker audio follows the last physical
++/// controller via [`other_pad_in_use`], independently of prompt changes.
+ pub(crate) fn playstation_aside() -> bool {
+     playstation_aside_of(last_input(), HOST_OTHER_PAD.load(Ordering::Relaxed))
+ }
+@@ -3251,6 +3251,7 @@ impl State {
          };
          menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
          let merged = sample.merge(pad, &mut self.taps, now);
@@ -134,7 +148,7 @@ index 7146282..1bfb539 100644
          self.update(devices, PAD, Some(Value::Pad(merged)), now, &mut events);
          self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
          events
-@@ -3847,6 +3849,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
+@@ -3847,6 +3848,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
      };
      if playstation::enabled() {
          playstation::set_levels(feedback, left_trigger, right_trigger);
@@ -142,7 +156,7 @@ index 7146282..1bfb539 100644
      }
      let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
      // The call returns at once, as the API's does: the levels are left for
-@@ -4301,3 +4304,6 @@ mod sdl_switch_tests {
+@@ -4301,3 +4303,6 @@ mod sdl_switch_tests {
          }
      }
  }
@@ -3840,6 +3854,283 @@ index c15a889..174f091 100644
              crate::mouselook::trigger_place()
          } else {
              TriggerPlace::Unsure
+diff --git a/crates/larp-hle/src/modules/gameinput/speaker.rs b/crates/larp-hle/src/modules/gameinput/speaker.rs
+index 097b2ff..c070e33 100644
+--- a/crates/larp-hle/src/modules/gameinput/speaker.rs
++++ b/crates/larp-hle/src/modules/gameinput/speaker.rs
+@@ -508,7 +508,7 @@ pub(super) fn armed() -> bool {
+ /// USB or Bluetooth audio the player has open, `None` for none that is known.
+ /// Called by the player with every turn while it plays, and once when it stops.
+ pub(super) fn route(stream: Option<u64>) {
+-    let aside = super::playstation_aside();
++    let other_pad = super::other_pad_in_use();
+     if stream.is_some() {
+         tell_group();
+     }
+@@ -516,8 +516,9 @@ pub(super) fn route(stream: Option<u64>) {
+     let armed = stream.is_some() && stream == owner.id && available() && options::on(ControllerOption::Speaker);
+     // Headphones: the PS5 then leaves the speaker off, and the sounds stay on
+     // the main output. So they do until the pad has said there are none, and
+-    // while the keyboard and mouse or another pad is in use.
+-    owner.asked = armed && owner.jack == Some(false) && !muted() && !aside;
++    // while another pad is in use. A mouse movement or a key press may
++    // change prompts mid-call, but must not reroute or flush the audio.
++    owner.asked = armed && owner.jack == Some(false) && !muted() && !other_pad;
+     if armed && !self::armed() {
+         // Nothing made ready before counts as a call.
+         phone::reset();
+@@ -723,37 +724,6 @@ pub(super) unsafe fn bus(base: usize, group: usize) -> Option<Bus> {
+     }
+ }
+ 
+-/// One mixer frame put together from several buses: each adds its samples,
+-/// and the frame goes out with the last of them, or before a bus adds to it
+-/// a second time (the last was skipped).
+-struct Gather {
+-    frame: [f32; FRAME],
+-    seen: u8,
+-}
+-
+-impl Gather {
+-    const fn new() -> Gather {
+-        Gather { frame: [0.0; FRAME], seen: 0 }
+-    }
+-
+-    /// Adds `samples` of bus number `from`; a whole frame to play, if this
+-    /// begins the next or is `last`.
+-    fn add(&mut self, from: u8, samples: &[f32], last: bool) -> [Option<[f32; FRAME]>; 2] {
+-        let before = (self.seen & (1 << from) != 0).then(|| self.take());
+-        for (sum, &s) in self.frame.iter_mut().zip(samples) {
+-            *sum += if s.is_finite() { s } else { 0.0 };
+-        }
+-        self.seen |= 1 << from;
+-        [before, last.then(|| self.take())]
+-    }
+-
+-    fn take(&mut self) -> [f32; FRAME] {
+-        self.seen = 0;
+-        std::mem::replace(&mut self.frame, [0.0; FRAME])
+-    }
+-}
+-
+-static RADIO: Mutex<Gather> = Mutex::new(Gather::new());
+ /// The police radio's and the phone voice's samples from the mixer to the
+ /// player.
+ static SCANNER: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
+@@ -793,7 +763,10 @@ pub(super) unsafe fn take_bus(group: usize, which: Bus) {
+     }
+     let phone = || PHONE_ROUTED.load(Ordering::Relaxed) != 0;
+     let wanted = match which {
+-        Bus::RadioDirect | Bus::Radio => options::on(ControllerOption::CopScanner),
++        // Match the 0.9.1 speaker routing. ScannerFE feeds ScannerPos, which also
++        // carries nearby world audio. Leave that downstream mix on the main output.
++        Bus::RadioDirect => options::on(ControllerOption::CopScanner),
++        Bus::Radio => false,
+         Bus::Handset => phone(),
+         // A line over the phone: its bus holds the one at the other end, and
+         // is silent while the player's character speaks, whom the title plays
+@@ -822,21 +795,17 @@ pub(super) unsafe fn take_bus(group: usize, which: Bus) {
+     }
+     let both = both();
+     match which {
+-        Bus::RadioDirect | Bus::Radio => {
++        Bus::RadioDirect => {
+             heard(FROM_RADIO, samples);
+-            let last = which == Bus::Radio;
+-            // With the buses left as they are, the last holds the first's.
+-            if last || !both {
+-                for frame in lock(&RADIO).add(u8::from(last), samples, last).into_iter().flatten() {
+-                    push(&SCANNER, &frame, 2.0);
+-                }
+-            }
++            // Send once even in "both" mode. The original frame can then continue
++            // into ScannerPos without duplicating it on the controller.
++            push(&SCANNER, samples, 2.0);
+         }
+         Bus::Handset | Bus::Speech(_) => {
+             heard(FROM_HANDSET, samples);
+             push(&HANDSET, samples, if which == Bus::Handset { 2.0 } else { 1.5 });
+         }
+-        Bus::Announcements => return,
++        Bus::Radio | Bus::Announcements => return,
+     }
+     if !both {
+         samples.fill(0.0);
+@@ -1535,20 +1504,42 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn buses_gather_into_one_frame() {
+-        let (a, b) = ([0.25f32; FRAME], [0.5f32; FRAME]);
+-        let mut g = Gather::new();
+-        // The first, then the last: one frame, both in it.
+-        assert_eq!(g.add(0, &a, false), [None, None]);
+-        let [before, whole] = g.add(1, &b, true);
+-        assert!(before.is_none() && whole.unwrap().iter().all(|&s| s == 0.75));
+-        // The last was skipped: its frame goes out before the next begins.
+-        assert_eq!(g.add(0, &a, false), [None, None]);
+-        let [before, whole] = g.add(0, &b, false);
+-        assert!(whole.is_none() && before.unwrap().iter().all(|&s| s == 0.25));
+-        // The last alone.
+-        g.take();
+-        assert!(g.add(1, &b, true)[1].unwrap().iter().all(|&s| s == 0.5));
++    fn positional_radio_stays_in_the_world_with_or_without_direct_audio() {
++        let _pad = Pad::new(Some(false), true);
++        let mut samples = [0.0f32; FRAME];
++        let mut bus = vec![0usize; GROUP_SIZE / size_of::<usize>() + 1];
++        let at = bus.as_mut_ptr() as usize;
++        // SAFETY: the mono group and its sample buffer live for the whole test.
++        unsafe {
++            ((at + GROUP_CHANNELS) as *mut u32).write(1);
++            ((at + GROUP_BUFFERS) as *mut usize).write(samples.as_mut_ptr() as usize);
++        }
++        for (choice, keep_direct) in [(1.0, false), (2.0, true)] {
++            options::set(ControllerOption::Speaker, Some(choice));
++            route(Some(Pad::ID));
++            assert!(routed());
++            for direct in [false, true, false, true] {
++                let mut world = 0.125;
++                if direct {
++                    samples.fill(0.25);
++                    // SAFETY: the stand-in group above now holds ScannerFE.
++                    unsafe { take_bus(at, Bus::RadioDirect) };
++                    assert_eq!(samples, [if keep_direct { 0.25 } else { 0.0 }; FRAME]);
++                    world += samples[0];
++                }
++                samples.fill(world);
++                // SAFETY: same group, now holding the downstream ScannerPos mix.
++                unsafe { take_bus(at, Bus::Radio) };
++                assert_eq!(samples, [world; FRAME], "the main output lost local radio");
++                let pad: Vec<_> = lock(&SCANNER).drain(..).collect();
++                if direct {
++                    assert_eq!(pad, [0.5 * extra_gain(); FRAME], "send only the direct frame, once");
++                } else {
++                    assert!(pad.is_empty(), "nearby radio leaked to the controller");
++                }
++            }
++        }
++        options::set(ControllerOption::Speaker, None);
+     }
+ 
+     /// An alarm or a recording has a route too, and is not the phone's.
+@@ -1712,7 +1703,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_police_radio_bus_is_silenced_only_while_the_pad_plays_it() {
++    fn direct_radio_is_silenced_only_while_the_pad_plays_it() {
+         let _pad = Pad::new(Some(false), false);
+         // A stand-in image: a manager with three groups, the third the bus.
+         let mut samples = vec![0.25f32; FRAME];
+@@ -1724,18 +1715,18 @@ mod tests {
+             ((bus + GROUP_CHANNELS) as *mut u32).write_unaligned(1);
+             ((bus + GROUP_BUFFERS) as *mut usize).write_unaligned(samples.as_mut_ptr() as usize);
+             // Not routed: left to the normal output.
+-            take_bus(bus, Bus::Radio);
++            take_bus(bus, Bus::RadioDirect);
+             assert!(samples.iter().all(|&s| s == 0.25));
+             route(Some(Pad::ID));
+-            take_bus(bus, Bus::Radio);
++            take_bus(bus, Bus::RadioDirect);
+             assert!(samples.iter().all(|&s| s == 0.25), "the speaker is not confirmed on");
+             path_set(Pad::ID, true);
+-            take_bus(bus, Bus::Radio);
++            take_bus(bus, Bus::RadioDirect);
+         }
+         assert!(samples.iter().all(|&s| s == 0.0));
+         let taken: Vec<f32> = lock(&SCANNER).drain(..).collect();
+         assert_eq!(taken.len(), FRAME);
+-        assert!(taken.iter().all(|&s| s == 0.5));
++        assert!(taken.iter().all(|&s| s == 0.5 * extra_gain()));
+     }
+ 
+     #[test]
+@@ -1754,7 +1745,11 @@ mod tests {
+             options::set(ControllerOption::CopScanner, radio);
+             route(Some(Pad::ID));
+             assert!(routed(), "the speaker itself stays on");
+-            for (which, on) in [(Bus::Handset, phone != Some(0.0)), (Bus::Radio, radio != Some(0.0))] {
++            for (which, on) in [
++                (Bus::Handset, phone != Some(0.0)),
++                (Bus::RadioDirect, radio != Some(0.0)),
++                (Bus::Radio, false),
++            ] {
+                 samples.fill(0.25);
+                 // SAFETY: as above.
+                 unsafe { take_bus(at, which) };
+@@ -1799,6 +1794,72 @@ mod tests {
+         assert!(id < -1, "no group yet, and not the title's -1");
+     }
+ 
++    #[test]
++    fn changing_prompts_does_not_interrupt_controller_audio() {
++        // The prompt and last-pad state are process-wide. Isolate real input
++        // transitions from the other tests without opening a physical device.
++        const CHILD: &str = "LARP_TEST_SPEAKER_PROMPTS";
++        if std::env::var_os(CHILD).is_none() {
++            let result = std::process::Command::new(std::env::current_exe().unwrap())
++                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
++                .env(CHILD, "1")
++                .output()
++                .unwrap();
++            assert!(
++                result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed;"),
++                "{}{}",
++                String::from_utf8_lossy(&result.stdout),
++                String::from_utf8_lossy(&result.stderr)
++            );
++            return;
++        }
++        use super::super::{HOST_OTHER_PAD, LastInput, last_input, note_input, playstation_aside};
++        let _pad = Pad::new(Some(false), true);
++        let tick = || route(Some(Pad::ID));
++        HOST_OTHER_PAD.store(true, Ordering::Relaxed);
++        note_input(LastInput::PlayStationPad, "pad");
++        tick();
++        assert_eq!(hooks(), [1; 3]);
++        push_for_test(&[0.125; 32]);
++        for why in ["mouse moved", "key pressed", "mouse button or wheel"] {
++            note_input(LastInput::KeyboardMouse, why);
++            tick();
++            assert_eq!(last_input(), Some(LastInput::KeyboardMouse));
++            assert!(playstation_aside(), "haptics still follow the input device");
++            assert_eq!(hooks(), [1; 3]);
++            assert_eq!(queued(), 32);
++            note_input(LastInput::PlayStationPad, "pad");
++            tick();
++            assert_eq!(queued(), 32);
++        }
++        note_input(LastInput::Pad, "another pad");
++        tick();
++        assert_eq!(hooks(), [1, 0, 0]);
++        assert_eq!(queued(), 0);
++        note_input(LastInput::KeyboardMouse, "mouse moved");
++        tick();
++        assert!(!routed());
++        HOST_OTHER_PAD.store(false, Ordering::Relaxed);
++        tick();
++        assert_eq!(hooks(), [1; 3]);
++        headphones(Pad::ID, true);
++        tick();
++        assert!(!routed());
++        headphones(Pad::ID, false);
++        tick();
++        assert!(routed());
++        options::set(ControllerOption::MuteButton, Some(1.0));
++        mute_pressed();
++        tick();
++        assert!(!routed());
++        mute_pressed();
++        tick();
++        assert!(routed());
++        own(None, None);
++        tick();
++        assert_eq!(hooks(), [0; 3]);
++    }
++
+     #[test]
+     fn the_hooks_are_armed_while_a_pad_streams_and_the_speaker_is_on() {
+         let _pad = Pad::new(Some(false), true);
 diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
 index eafd2fd..db15a42 100644
 --- a/crates/larp-hle/src/settings.rs

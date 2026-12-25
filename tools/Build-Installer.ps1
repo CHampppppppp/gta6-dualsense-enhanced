@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory=$true)] [string]$Official,
     [Parameter(Mandatory=$true)] [string]$Rebuilt,
+    [string]$PreviousInstaller,
     [switch]$ReuseDeltas
 )
 $ErrorActionPreference='Stop'
@@ -28,7 +29,9 @@ $flags=@('/nologo','/platform:x64','/optimize+','/codepage:65001','/warnaserror+
     "$gen\Hashes.cs","$root\installer\Package.cs")
 & $csc '/target:exe' "/out:$out\RoundTrip.exe" @flags "$root\tests\RoundTrip.cs"
 if($LASTEXITCODE){throw 'Unable to build the fixture.'}
-& "$out\RoundTrip.exe" $base
+$fixtureArgs=@($base)
+if($PreviousInstaller){$fixtureArgs+=(Resolve-Path -LiteralPath $PreviousInstaller).Path}
+& "$out\RoundTrip.exe" @fixtureArgs
 if($LASTEXITCODE){throw 'Installer checks failed.'}
 $name='gta6-dualsense-enhanced-0.9.2-win-x64.exe'
 & $csc '/target:winexe' "/win32manifest:$root\installer\app.manifest" "/win32icon:$root\installer\app.ico" "/out:$out\$name" @flags "$root\installer\Setup.cs"

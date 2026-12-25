@@ -12,8 +12,8 @@ using System.Collections.Generic;
 
 [assembly: AssemblyTitle("GTA6 DualSense Enhanced")]
 [assembly: AssemblyProduct("GTA6 DualSense Enhanced")]
-[assembly: AssemblyVersion("0.9.2.1")]
-[assembly: AssemblyFileVersion("0.9.2.1")]
+[assembly: AssemblyVersion("0.9.2.2")]
+[assembly: AssemblyFileVersion("0.9.2.2")]
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 internal static class Package
@@ -85,12 +85,19 @@ internal static class Package
                   T("请使用真实文件夹，跳过了链接 ", "Link not supported: ") + path);
     }
 
-    internal enum State { Original, Enhanced, Mixed }
+    // Both outputs from the published 0.9.2.1 wizard, in Files order.
+    // An update always rebuilds from the verified stock backup.
+    static readonly string[] Previous = {
+        "aa08bec90a4d390d5aeebd59a8d678a8d180af60e210281c8c8c00b9184e7f7a",
+        "4f534582e530168a6393ff54894f4effaa2278962ef93f4f1626be8da95c2521"
+    };
+
+    internal enum State { Original, Previous, Enhanced, Mixed }
     internal static State Inspect(string root)
     {
         Check(!String.IsNullOrEmpty(root) && Directory.Exists(root), T("请选择 VODKA 文件夹。","Select your VODKA folder."));
         Plain(root);
-        int patched = 0;
+        int patched = 0, previous = 0;
         for (int i=0; i<2; i++) {
             string path = Path.Combine(root, Files[i]);
             Plain(path);
@@ -101,11 +108,14 @@ internal static class Package
                 throw new InvalidDataException(T("请先用 v0.9.0.1 安装器恢复原版，再将 VODKA 更新至 0.9.2。",
                     "Restore with the v0.9.0.1 installer first, then update VODKA to 0.9.2."));
             if (hash == Hashes.Patched[i]) patched++;
+            else if (hash == Previous[i]) previous++;
             else Check(hash == Hashes.Original[i],
-                Files[i] + T(" 与官方 Windows x64 0.9.2 不匹配。请使用未修改的版本。未覆盖文件。",
-                " is not the original Windows x64 0.9.2 build. No files overwritten."));
+                Files[i] + T(" 与支持的版本不匹配。请检查 VODKA 版本及其他补丁。文件未更改。",
+                " does not match a supported build. Check your VODKA version and other patches. No files changed."));
         }
-        return patched==0 ? State.Original : patched==2 ? State.Enhanced : State.Mixed;
+        if (patched==2) return State.Enhanced;
+        if (previous==2) return State.Previous;
+        return patched+previous==0 ? State.Original : State.Mixed;
     }
 
     static void Stopped(string root)
@@ -173,7 +183,7 @@ internal static class Package
                 if (restore) {
                     File.Copy(saved,ready);
                     Check(Digest(ready)==Hashes.Original[i],"Restore verification failed");
-                } else if (state==State.Original) {
+                } else {
                     string delta = Path.Combine(work,"patch"+i);
                     using(var data = Assembly.GetExecutingAssembly().GetManifestResourceStream(Files[i]+".delta"))
                     using(var dst = File.Open(delta,FileMode.CreateNew)) { data.CopyTo(dst); }
